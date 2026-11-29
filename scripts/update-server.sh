@@ -188,6 +188,18 @@ release_counter=$((release_counter + 1))
 release_name=$(printf '%04d-%s' "$release_counter" "$current_commit")
 release="$releases_dir/$release_name"
 
+# Safe retry: if a release directory with this name exists from a failed attempt,
+# remove it. The counter is only persisted after successful activation, so an
+# existing directory with this counter value must be incomplete.
+if [[ -e $release ]]; then
+    # Verify it's not the active release
+    if [[ $release == "$previous_release" ]]; then
+        die "Release $release_name is already active. Cannot update to the same version."
+    fi
+    step "Removing incomplete release directory from previous failed attempt: $release_name"
+    rm -rf -- "$release"
+fi
+
 install -d -o root -g root -m 0755 "$release"
 mkdir -p "$release/server" "$release/clients/browser" "$release/rollback"
 cp "$checkout/server/main.py" "$release/server/"
@@ -198,6 +210,8 @@ cp "$checkout/clients/browser"/{app.js,app.css,auth-form.js,crypto.js,index.html
     "$release/clients/browser/"
 
 dependencies_dir="$root/dependencies"
+# Ensure cache directories exist and are writable by root (update runs as root)
+install -d -o root -g root -m 0755 "$dependencies_dir/pip-cache" "$dependencies_dir/npm-cache"
 shared_node_bin="$dependencies_dir/node/bin/node"
 node_path=
 for candidate in \
@@ -295,6 +309,7 @@ elif [[ -d $previous_release/clients/browser/node_modules &&
 fi
 if [[ -z $browser_modules ]]; then
     browser_build=$(mktemp -d "$dependencies_dir/frontend/.browser-${browser_key}.XXXXXXXX")
+    chmod 0755 "$browser_build"
     cp "$checkout/clients/browser"/{package.json,package-lock.json} "$browser_build/"
     step "Installing browser dependencies for the current lockfiles"
     (cd "$browser_build" && npm ci --no-audit --no-fund --cache "$root/dependencies/npm-cache") ||

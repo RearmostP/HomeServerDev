@@ -97,6 +97,8 @@ sudo install -d -m 0755 "$code_dir" "$releases_dir" "$storage_dir" "$config_dir"
 sudo install -d -m 0755 -o "$checkout_owner" -g "$checkout_owner" "$python_deps_dir" "$frontend_deps_dir"
 # Node.js deps dir is root-owned (installed via sudo)
 sudo install -d -m 0755 "$node_deps_dir"
+# Create cache directories owned by installer user so pip/npm can write to them
+sudo install -d -m 0755 -o "$checkout_owner" -g "$checkout_owner" "$dependencies_dir/pip-cache" "$dependencies_dir/npm-cache"
 
 # Grant the service account traversal access to the installation root using ACLs.
 # This avoids changing ownership or group permissions on shared system directories.
@@ -196,6 +198,22 @@ release_counter=$((release_counter + 1))
 release_name=$(printf '%04d-%s' "$release_counter" "$commit_short")
 release="$releases_dir/$release_name"
 
+# Safe retry: if a release directory with this name exists from a failed attempt,
+# remove it. The counter is only persisted after successful activation, so an
+# existing directory with this counter value must be incomplete.
+if [[ -e $release ]]; then
+    # Verify it's not the active release (fresh install has no active release)
+    if systemctl is-active --quiet "$service" 2>/dev/null; then
+        active_working_dir=$(systemctl show --property=WorkingDirectory --value "$service" 2>/dev/null || true)
+        active_release=$(dirname -- "$active_working_dir" 2>/dev/null || true)
+        if [[ $active_release == "$release" ]]; then
+            die "Release $release_name is already active. Cannot reinstall the same version."
+        fi
+    fi
+    step "Removing incomplete release directory from previous failed attempt: $release_name"
+    sudo rm -rf -- "$release"
+fi
+
 sudo install -d -m 0755 "$release"
 sudo chown "$(id -u):$(id -g)" "$release"
 # Do NOT create $release/node as a directory; it will be a symlink to shared node
@@ -286,7 +304,9 @@ browser_key=$(browser_dependency_key "$repo/clients/browser")
 browser_cache="$frontend_deps_dir/browser-${browser_key}-node${node_major}-${architecture}"
 if [[ ! -f $browser_cache/.complete ]]; then
     # Staging directory is created under frontend_deps_dir which is owned by installer user
+    # mktemp creates 0700; widen to 0755 so the installer user can traverse during build
     browser_build=$(mktemp -d "$frontend_deps_dir/.browser-${browser_key}.XXXXXXXX")
+    chmod 0755 "$browser_build"
     cp "$repo/clients/browser"/{package.json,package-lock.json} "$browser_build/"
     step "Installing browser dependencies for the current lockfiles"
     (cd "$browser_build" && npm ci --no-audit --no-fund --cache "$dependencies_dir/npm-cache") ||
@@ -306,7 +326,9 @@ step "Building the browser client"
     die "The browser client build failed."
 
 if ! sudo test -s "$config_dir/opaque.env"; then
-    setup=$(node --input-type=module <<'JS'
+    # Run the OPAQUE setup snippet from the browser directory where node_modules symlink exists
+    # so that Node can resolve @serenity-kit/opaque correctly.
+    setup=$(cd "$release/clients/browser" && node --input-type=module <<'JS'
 import * as opaque from "@serenity-kit/opaque";
 await opaque.ready;
 process.stdout.write(opaque.server.createSetup());
