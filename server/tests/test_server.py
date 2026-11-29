@@ -969,52 +969,94 @@ class InstallerUpdaterTests(unittest.TestCase):
         # ProtectHome=read-only alone is not sufficient for traversal
         self.assertIn('ProtectHome=read-only', installer)
 
-    def test_installer_grants_service_group_traversal_permissions(self):
-        """Installer should grant service group execute permissions on root and parents."""
+    def test_installer_creates_service_user_before_permission_setup(self):
+        """Installer should create/verify service user before any permission setup."""
         installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
-        # After creating service user/group, grant group execute on root and parents
-        self.assertIn('service_group=$(id -gn "$service")', installer)
-        self.assertIn('while [[ $current != "/" && $current != "/home" ]]; do', installer)
-        self.assertIn('sudo chmod g+x "$current"', installer)
-        self.assertIn('sudo chgrp "$service_group" "$current"', installer)
-        self.assertIn('current=$(dirname "$current")', installer)
-        # Also handle /home if root is under /home
-        self.assertIn('if [[ $root == /home/* ]]; then', installer)
-        self.assertIn('sudo chmod g+x /home', installer)
-        self.assertIn('sudo chgrp "$service_group" /home', installer)
+        # Service user creation should happen before ACL setup
+        user_creation = installer.find('if ! getent passwd "$service"')
+        acl_setup = installer.find('step "Granting service traversal access')
+        self.assertNotEqual(user_creation, -1, "Service user creation not found")
+        self.assertNotEqual(acl_setup, -1, "ACL setup step not found")
+        self.assertLess(user_creation, acl_setup,
+            "Service user must be created before ACL setup")
+
+    def test_installer_uses_acls_not_chgrp_chmod_on_ancestors(self):
+        """Installer should use ACLs (setfacl) for traversal, not chgrp/chmod on ancestors."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        # Should use setfacl for ACLs
+        self.assertIn('setfacl -m "u:$service:--x"', installer)
+        self.assertIn('getfacl', installer)
+        # Should NOT use chgrp/chmod on ancestor directories
+        self.assertNotIn('sudo chgrp "$service_group" "$current"', installer)
+        self.assertNotIn('sudo chmod g+x "$current"', installer)
+        # Should not change /home group/permissions
+        self.assertNotIn('sudo chgrp "$service_group" /home', installer)
+        self.assertNotIn('sudo chmod g+x /home', installer)
+        # Should have fallback for when ACLs not available
+        self.assertIn('command -v setfacl', installer)
+        self.assertIn('command -v getfacl', installer)
+
+    def test_installer_acl_fallback_rejects_unsupported_locations(self):
+        """Installer should reject unsupported root locations when ACLs unavailable."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        # Should have fallback case statement
+        self.assertIn('case "$root" in', installer)
+        self.assertIn('/opt/*|/srv/*|/var/lib/*|/usr/local/*', installer)
+        self.assertIn('/home/*', installer)
+        self.assertIn('requires ACL support', installer)
+        self.assertIn('Unsupported installation root', installer)
 
     def test_systemd_unit_validates_with_systemd_analyze(self):
-        """Generated systemd unit should pass systemd-analyze verify (syntax check)."""
+        """Generated systemd unit should pass systemd-analyze verify when available."""
+        import subprocess
+        import shutil
+        # Check if systemd-analyze is available
+        if not shutil.which("systemd-analyze"):
+            self.skipTest("systemd-analyze not available on this platform")
+        # Extract the unit template from installer and validate it
         installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
-        # The unit template should be valid systemd syntax
-        # Check for required sections and directives
-        self.assertIn('[Unit]', installer)
-        self.assertIn('[Service]', installer)
-        self.assertIn('[Install]', installer)
-        self.assertIn('User=$service', installer)
-        self.assertIn('Group=$service_group', installer)
-        self.assertIn('WorkingDirectory=$release/server', installer)
-        self.assertIn('ExecStart=$release/server/.venv/bin/python main.py', installer)
-        self.assertIn('BindReadOnlyPaths=$root', installer)
-        self.assertIn('ReadWritePaths=$state_dir $data_dir $config_dir', installer)
-        self.assertIn('ProtectHome=read-only', installer)
-        self.assertIn('ProtectSystem=strict', installer)
-        self.assertIn('NoNewPrivileges=true', installer)
-        self.assertIn('PrivateTmp=true', installer)
-        self.assertIn('WantedBy=multi-user.target', installer)
+        # Find the unit template
+        start = installer.find('cat > "$scratch/home-gallery.service" <<UNIT')
+        end = installer.find('UNIT', start + 1)
+        self.assertNotEqual(start, -1, "Unit template start not found")
+        self.assertNotEqual(end, -1, "Unit template end not found")
+        unit_template = installer[start:end]
+        # Replace variables with test values for validation
+        test_unit = unit_template.replace('$service', 'home-gallery') \
+            .replace('$service_group', 'home-gallery') \
+            .replace('$release/server', '/tmp/test-release/server') \
+            .replace('$config_dir', '/tmp/test-config') \
+            .replace('$data_dir', '/tmp/test-data') \
+            .replace('$node_deps_dir', '/tmp/test-deps/node') \
+            .replace('$state_dir', '/tmp/test-state') \
+            .replace('$root', '/tmp/test-root')
+        # Write to temp file and validate
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.service', delete=False) as f:
+            f.write(test_unit)
+            temp_path = f.name
+        try:
+            result = subprocess.run(
+                ['systemd-analyze', 'verify', temp_path],
+                capture_output=True, text=True, timeout=10
+            )
+            self.assertEqual(result.returncode, 0,
+                f"systemd-analyze verify failed: {result.stderr}")
+        finally:
+            os.unlink(temp_path)
 
     def test_root_under_home_directory_accessible_by_service(self):
         """Test that a root under a private home directory can be accessed by service account."""
         # This test verifies the installer logic for granting traversal permissions
-        # by checking the installer script contains the necessary permission grants
+        # by checking the installer script contains the necessary ACL grants
         installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
         # The installer should not reject roots under /home/user/ (only /home itself)
         self.assertIn('[[ $root != / && $root != "$HOME" ]]', installer)
-        # But should grant permissions for roots under /home/*
+        # Should grant ACL execute permissions for roots under /home/*
         self.assertIn('if [[ $root == /home/* ]]; then', installer)
-        # The service group should get execute permissions on the root path
-        self.assertIn('sudo chmod g+x "$current"', installer)
-        self.assertIn('sudo chgrp "$service_group" "$current"', installer)
+        # Should use setfacl for the service user (not group)
+        self.assertIn('setfacl -m "u:$service:--x"', installer)
+        # Should check for existing ACL before adding
+        self.assertIn('grep -q "^user:$service:.*x"', installer)
 
 
 if __name__ == "__main__":

@@ -82,6 +82,13 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 fetch() { curl --fail --silent --show-error --location --retry 2 --proto '=https' -o "$2" "$1"; }
 
+# Create or verify the service user and group FIRST, before any permission setup
+step "Creating service user and group"
+if ! getent passwd "$service" >/dev/null; then
+    sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$service"
+fi
+service_group=$(id -gn "$service")
+
 step "Creating directory layout under $root"
 # Create directories with proper ownership for shared dependencies
 # The installer user needs write access to staging areas; final locations are root-owned
@@ -91,23 +98,42 @@ sudo install -d -m 0755 -o "$checkout_owner" -g "$checkout_owner" "$python_deps_
 # Node.js deps dir is root-owned (installed via sudo)
 sudo install -d -m 0755 "$node_deps_dir"
 
-# Ensure the service user can traverse to the installation root.
-# The service runs as user 'home-gallery' in group 'home-gallery'.
-# Grant the service group execute permissions on the root and its parents
-# so the service can reach storage/ and dependencies/ under it.
-step "Granting service traversal access to installation root"
-service_group=$(id -gn "$service")
-# Walk up from root to /home (or /) and grant group execute on each directory
-current="$root"
-while [[ $current != "/" && $current != "/home" ]]; do
-    sudo chmod g+x "$current"
-    sudo chgrp "$service_group" "$current"
-    current=$(dirname "$current")
-done
-# Also ensure /home has group execute if root is under /home
-if [[ $root == /home/* ]]; then
-    sudo chmod g+x /home
-    sudo chgrp "$service_group" /home
+# Grant the service account traversal access to the installation root using ACLs.
+# This avoids changing ownership or group permissions on shared system directories.
+# We apply execute-only ACLs for the 'home-gallery' user on each path component
+# from the root up to (but not including) /home or /.
+step "Granting service traversal access to installation root via ACLs"
+if command -v setfacl >/dev/null && command -v getfacl >/dev/null; then
+    current="$root"
+    while [[ $current != "/" && $current != "/home" ]]; do
+        # Check if ACL already exists for the service user
+        if ! sudo getfacl "$current" 2>/dev/null | grep -q "^user:$service:.*x"; then
+            sudo setfacl -m "u:$service:--x" "$current"
+        fi
+        current=$(dirname "$current")
+    done
+    # If root is under /home, also grant access to /home
+    if [[ $root == /home/* ]]; then
+        if ! sudo getfacl /home 2>/dev/null | grep -q "^user:$service:.*x"; then
+            sudo setfacl -m "u:$service:--x" /home
+        fi
+    fi
+else
+    # Fallback: if ACLs are not available, require root to be in a supported location
+    # that is already accessible (e.g., /opt/home-gallery, /srv/home-gallery)
+    # and fail with a clear message for unsupported locations.
+    case "$root" in
+        /opt/*|/srv/*|/var/lib/*|/usr/local/*)
+            # These are standard system locations that can be made accessible
+            # via group permissions if needed, but we don't modify them here.
+            ;;
+        /home/*)
+            die "Installation root under /home requires ACL support (setfacl/getfacl). Please install acl package or choose a root under /opt, /srv, /var/lib, or /usr/local."
+            ;;
+        *)
+            die "Unsupported installation root: $root. Supported locations: /opt/*, /srv/*, /var/lib/*, /usr/local/*, or /home/* with ACL support."
+            ;;
+    esac
 fi
 
 gallery_origin=${GALLERY_ORIGIN:-}
@@ -138,10 +164,6 @@ if (
 PY
 
 step "Building the gallery"
-if ! getent passwd "$service" >/dev/null; then
-    sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$service"
-fi
-service_group=$(id -gn "$service")
 sudo install -d -m 0750 -o root -g "$service_group" "$config_dir"
 if ! sudo test -s "$config_dir/opaque.env" && sudo test -e "$data_dir/gallery.sqlite3"; then
     die "An existing gallery database requires its original OPAQUE setup. Restore opaque.env before rerunning."
@@ -343,9 +365,9 @@ PrivateTmp=true
 ProtectHome=read-only
 ProtectSystem=strict
 ReadWritePaths=$state_dir $data_dir $config_dir
-# Filesystem traversal permissions are granted by the installer via group
-# execute permissions on the root and its parent directories (up to /home).
-# BindReadOnlyPaths provides additional systemd-level read-only access.
+# Filesystem traversal for the service account is granted via ACLs on the
+# installation root and its path components (set by installer). BindReadOnlyPaths
+# provides additional systemd-level read-only access to the root.
 BindReadOnlyPaths=$root
 
 [Install]
