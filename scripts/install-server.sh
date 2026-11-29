@@ -91,6 +91,25 @@ sudo install -d -m 0755 -o "$checkout_owner" -g "$checkout_owner" "$python_deps_
 # Node.js deps dir is root-owned (installed via sudo)
 sudo install -d -m 0755 "$node_deps_dir"
 
+# Ensure the service user can traverse to the installation root.
+# The service runs as user 'home-gallery' in group 'home-gallery'.
+# Grant the service group execute permissions on the root and its parents
+# so the service can reach storage/ and dependencies/ under it.
+step "Granting service traversal access to installation root"
+service_group=$(id -gn "$service")
+# Walk up from root to /home (or /) and grant group execute on each directory
+current="$root"
+while [[ $current != "/" && $current != "/home" ]]; do
+    sudo chmod g+x "$current"
+    sudo chgrp "$service_group" "$current"
+    current=$(dirname "$current")
+done
+# Also ensure /home has group execute if root is under /home
+if [[ $root == /home/* ]]; then
+    sudo chmod g+x /home
+    sudo chgrp "$service_group" /home
+fi
+
 gallery_origin=${GALLERY_ORIGIN:-}
 if [[ -z $gallery_origin ]] && sudo test -s "$config_dir/gallery.env"; then
     gallery_origin=$(sudo sed -n 's/^GALLERY_ORIGIN=//p' "$config_dir/gallery.env" | head -n 1)
@@ -324,11 +343,9 @@ PrivateTmp=true
 ProtectHome=read-only
 ProtectSystem=strict
 ReadWritePaths=$state_dir $data_dir $config_dir
-# Grant traversal access to the installation root so the service can reach
-# storage/ and dependencies/ under it. The root is expected to be a dedicated
-# directory (not /home itself), so we allow read-only access to its parent.
-# If root is /home/user/my-server, we need access to /home/user/my-server.
-# Use BindReadOnlyPaths for precise access.
+# Filesystem traversal permissions are granted by the installer via group
+# execute permissions on the root and its parent directories (up to /home).
+# BindReadOnlyPaths provides additional systemd-level read-only access.
 BindReadOnlyPaths=$root
 
 [Install]

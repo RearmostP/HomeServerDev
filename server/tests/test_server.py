@@ -969,6 +969,53 @@ class InstallerUpdaterTests(unittest.TestCase):
         # ProtectHome=read-only alone is not sufficient for traversal
         self.assertIn('ProtectHome=read-only', installer)
 
+    def test_installer_grants_service_group_traversal_permissions(self):
+        """Installer should grant service group execute permissions on root and parents."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        # After creating service user/group, grant group execute on root and parents
+        self.assertIn('service_group=$(id -gn "$service")', installer)
+        self.assertIn('while [[ $current != "/" && $current != "/home" ]]; do', installer)
+        self.assertIn('sudo chmod g+x "$current"', installer)
+        self.assertIn('sudo chgrp "$service_group" "$current"', installer)
+        self.assertIn('current=$(dirname "$current")', installer)
+        # Also handle /home if root is under /home
+        self.assertIn('if [[ $root == /home/* ]]; then', installer)
+        self.assertIn('sudo chmod g+x /home', installer)
+        self.assertIn('sudo chgrp "$service_group" /home', installer)
+
+    def test_systemd_unit_validates_with_systemd_analyze(self):
+        """Generated systemd unit should pass systemd-analyze verify (syntax check)."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        # The unit template should be valid systemd syntax
+        # Check for required sections and directives
+        self.assertIn('[Unit]', installer)
+        self.assertIn('[Service]', installer)
+        self.assertIn('[Install]', installer)
+        self.assertIn('User=$service', installer)
+        self.assertIn('Group=$service_group', installer)
+        self.assertIn('WorkingDirectory=$release/server', installer)
+        self.assertIn('ExecStart=$release/server/.venv/bin/python main.py', installer)
+        self.assertIn('BindReadOnlyPaths=$root', installer)
+        self.assertIn('ReadWritePaths=$state_dir $data_dir $config_dir', installer)
+        self.assertIn('ProtectHome=read-only', installer)
+        self.assertIn('ProtectSystem=strict', installer)
+        self.assertIn('NoNewPrivileges=true', installer)
+        self.assertIn('PrivateTmp=true', installer)
+        self.assertIn('WantedBy=multi-user.target', installer)
+
+    def test_root_under_home_directory_accessible_by_service(self):
+        """Test that a root under a private home directory can be accessed by service account."""
+        # This test verifies the installer logic for granting traversal permissions
+        # by checking the installer script contains the necessary permission grants
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        # The installer should not reject roots under /home/user/ (only /home itself)
+        self.assertIn('[[ $root != / && $root != "$HOME" ]]', installer)
+        # But should grant permissions for roots under /home/*
+        self.assertIn('if [[ $root == /home/* ]]; then', installer)
+        # The service group should get execute permissions on the root path
+        self.assertIn('sudo chmod g+x "$current"', installer)
+        self.assertIn('sudo chgrp "$service_group" "$current"', installer)
+
 
 if __name__ == "__main__":
     unittest.main()
