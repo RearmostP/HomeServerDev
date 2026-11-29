@@ -3,13 +3,10 @@ set -Eeuo pipefail
 umask 022
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-install_dir=/opt/home-gallery
-config_dir=/etc/home-gallery
-state_dir=/server-storage
-service=home-gallery
+expected_remote=https://github.com/RearmostP/HomeServerDev.git
 roleforge_version=0.2.1
 roleforge_release=https://github.com/RearmostP/RoleForge/releases/download/v${roleforge_version}
-expected_remote=https://github.com/RearmostP/HomeServerDev.git
+service=home-gallery
 
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 step() { printf '\n%s\n' "$*"; }
@@ -48,6 +45,7 @@ checkout_upstream=$(git -C "$repo" rev-parse --abbrev-ref --symbolic-full-name '
     die "The checkout branch must have a configured upstream."
 [[ $checkout_upstream == "origin/$checkout_branch" ]] ||
     die "The checkout branch upstream must be origin/$checkout_branch."
+
 case "$(dpkg --print-architecture)" in
     amd64)
         node_arch=x64
@@ -62,14 +60,25 @@ esac
 command -v sudo >/dev/null || die "Install sudo and give your account sudo access."
 sudo -v
 
-scratch=$(mktemp -d)
-trap 'rm -rf -- "$scratch"' EXIT
-fetch() { curl --fail --silent --show-error --location --retry 2 --proto '=https' -o "$2" "$1"; }
+# Determine installation root from the documented layout: <root>/code/HomeServerDev
+# The repo is at <root>/code/HomeServerDev, so root is repo/../..
+root=$(cd -- "$repo/../.." && pwd)
+[[ $root != / && $root != "$HOME" ]] || die "Installation root appears to be a system or home directory. Choose a dedicated directory (e.g., ~/my-server)."
+[[ $root != *$'\n'* ]] || die "The installation root path must not contain newlines."
 
-step "Installing Debian dependencies"
-sudo apt-get update
-sudo apt-get install -y ca-certificates curl python3 python3-venv xz-utils
-python3 -c 'import sys; assert sys.version_info >= (3, 10), "Python 3.10 or newer required"'
+code_dir="$root/code"
+releases_dir="$code_dir/releases"
+storage_dir="$root/storage"
+config_dir="$storage_dir/config"
+state_dir="$storage_dir/state"
+data_dir="$storage_dir/data"
+dependencies_dir="$root/dependencies"
+python_deps_dir="$dependencies_dir/python"
+node_deps_dir="$dependencies_dir/node"
+frontend_deps_dir="$dependencies_dir/frontend"
+
+step "Creating directory layout under $root"
+sudo install -d -m 0755 "$code_dir" "$releases_dir" "$storage_dir" "$config_dir" "$state_dir" "$data_dir" "$dependencies_dir" "$python_deps_dir" "$node_deps_dir" "$frontend_deps_dir"
 
 gallery_origin=${GALLERY_ORIGIN:-}
 if [[ -z $gallery_origin ]] && sudo test -s "$config_dir/gallery.env"; then
@@ -99,16 +108,16 @@ if (
 PY
 
 step "Building the gallery"
-sudo install -d -m 0755 "$install_dir"
 if ! getent passwd "$service" >/dev/null; then
     sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$service"
 fi
 service_group=$(id -gn "$service")
 sudo install -d -m 0750 -o root -g "$service_group" "$config_dir"
-if ! sudo test -s "$config_dir/opaque.env" && sudo test -e "$state_dir/gallery.sqlite3"; then
+if ! sudo test -s "$config_dir/opaque.env" && sudo test -e "$data_dir/gallery.sqlite3"; then
     die "An existing gallery database requires its original OPAQUE setup. Restore opaque.env before rerunning."
 fi
 sudo install -d -m 0700 -o "$service" -g "$service_group" "$state_dir"
+sudo install -d -m 0700 -o "$service" -g "$service_group" "$data_dir"
 
 if ! sudo test -s "$config_dir/tailscale.env"; then
     read -r -s -p 'Tailscale auth key: ' tailscale_auth_key
@@ -121,7 +130,25 @@ fi
 sudo chown root:"$service_group" "$config_dir/tailscale.env"
 sudo chmod 0640 "$config_dir/tailscale.env"
 
-release=$(sudo mktemp -d "$install_dir/release.XXXXXXXX")
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+fetch() { curl --fail --silent --show-error --location --retry 2 --proto '=https' -o "$2" "$1"; }
+
+# Read or initialize release counter
+counter_file="$state_dir/release-counter"
+if sudo test -f "$counter_file"; then
+    release_counter=$(sudo cat "$counter_file")
+else
+    release_counter=0
+fi
+
+# Get current commit short hash
+commit_short=$(git -C "$repo" rev-parse --short HEAD)
+release_counter=$((release_counter + 1))
+release_name=$(printf '%04d-%s' "$release_counter" "$commit_short")
+release="$releases_dir/$release_name"
+
+sudo install -d -m 0755 "$release"
 sudo chown "$(id -u):$(id -g)" "$release"
 mkdir -p "$release/server" "$release/clients/browser" "$release/node"
 cp "$repo"/server/main.py "$release/server/"
@@ -139,8 +166,13 @@ fetch "$node_base/$archive" "$scratch/$archive"
     awk -v archive="$archive" '$2 == archive { print; found=1 } END { if (!found) exit 1 }' SHASUMS256.txt |
         sha256sum --check --strict --status
 )
-tar -xJf "$scratch/$archive" -C "$release/node" --strip-components=1
-export PATH="$release/node/bin:$PATH"
+# Install Node.js to shared dependencies directory
+sudo install -d -m 0755 "$node_deps_dir"
+sudo tar -xJf "$scratch/$archive" -C "$node_deps_dir" --strip-components=1
+sudo chown -hR root:root "$node_deps_dir"
+export PATH="$node_deps_dir/bin:$PATH"
+# Symlink node into release for consistency
+ln -s "$node_deps_dir" "$release/node"
 (
     cd "$release/clients/browser"
     npm ci --no-audit --no-fund
@@ -170,6 +202,7 @@ sudo chmod 0755 "$release"
 
 printf 'GALLERY_ORIGIN=%s\n' "$gallery_origin" > "$scratch/gallery.env"
 sudo install -m 0600 "$scratch/gallery.env" "$config_dir/gallery.env"
+
 cat > "$scratch/home-gallery.service" <<UNIT
 [Unit]
 Description=Home Gallery
@@ -183,6 +216,8 @@ WorkingDirectory=$release/server
 EnvironmentFile=$config_dir/opaque.env
 EnvironmentFile=$config_dir/gallery.env
 Environment=GALLERY_TAILSCALE_ROLE=1
+Environment=GALLERY_STORAGE_ROOT=$data_dir
+Environment=GALLERY_STATE_ROOT=$state_dir
 Environment=PATH=$release/node/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=$release/server/.venv/bin/python main.py
 Restart=on-failure
@@ -191,7 +226,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=strict
-ReadWritePaths=$state_dir
+ReadWritePaths=$state_dir $data_dir
 
 [Install]
 WantedBy=multi-user.target
@@ -221,7 +256,12 @@ for _ in {1..15}; do
 done
 [[ $ready == true ]] || die "The service did not respond. Inspect: sudo journalctl -u home-gallery -n 50"
 
+# Persist the release counter
+printf '%d\n' "$release_counter" > "$scratch/release-counter"
+sudo install -o root -g root -m 0644 "$scratch/release-counter" "$counter_file"
+
 cat > "$scratch/update.conf" <<CONFIG
+ROOT_PATH=$root
 CHECKOUT_PATH=$repo
 CHECKOUT_OWNER=$checkout_owner
 EXPECTED_REMOTE=$expected_remote
@@ -229,6 +269,7 @@ UPSTREAM_REMOTE=origin
 UPSTREAM_BRANCH=$checkout_branch
 CONFIG
 sudo install -o root -g root -m 0644 "$scratch/update.conf" "$config_dir/update.conf"
+
 cat > "$scratch/update-version" <<'WRAPPER'
 #!/usr/bin/env bash
 set -Eeuo pipefail
@@ -240,12 +281,13 @@ fi
 
 config=/etc/home-gallery/update.conf
 [[ -r $config ]] || { printf 'Missing updater configuration: %s\n' "$config" >&2; exit 1; }
+root=$(sed -n 's/^ROOT_PATH=//p' "$config")
 checkout=$(sed -n 's/^CHECKOUT_PATH=//p' "$config")
-[[ -n $checkout && -f "$checkout/scripts/update-server.sh" ]] || {
-    printf 'Saved HomeServerDev checkout or updater is unavailable.\n' >&2
+[[ -n $root && -n $checkout && -f "$checkout/scripts/update-server.sh" ]] || {
+    printf 'Saved HomeServerDev root, checkout, or updater is unavailable.\n' >&2
     exit 1
 }
-exec /bin/bash "$checkout/scripts/update-server.sh" --config "$config"
+exec /bin/bash "$checkout/scripts/update-server.sh" --config "$config" --root "$root"
 WRAPPER
 sudo install -d -o root -g root -m 0755 /usr/local/bin
 sudo install -o root -g root -m 0755 "$scratch/update-version" /usr/local/bin/update-version

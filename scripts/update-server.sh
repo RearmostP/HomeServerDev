@@ -3,8 +3,6 @@ set -Eeuo pipefail
 umask 022
 
 service=home-gallery
-install_dir=/opt/home-gallery
-config=/etc/home-gallery/update.conf
 expected_remote=https://github.com/RearmostP/HomeServerDev.git
 roleforge_version=0.2.1
 roleforge_release=https://github.com/RearmostP/RoleForge/releases/download/v${roleforge_version}
@@ -13,9 +11,27 @@ minimum_node_major=22
 die() { printf 'Update error: %s\n' "$*" >&2; exit 1; }
 step() { printf '\n%s\n' "$*"; }
 
+# Parse arguments
+config=
+root=
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --config)
+            config=$2
+            shift 2
+            ;;
+        --root)
+            root=$2
+            shift 2
+            ;;
+        *)
+            die "Unknown argument: $1"
+            ;;
+    esac
+done
+
 [[ $EUID -eq 0 ]] || die "Run through the installed update-version command."
-[[ $# -eq 2 && $1 == --config ]] || die "This script is intended to run through update-version."
-config=$2
+[[ -n $config && -n $root ]] || die "This script requires --config and --root arguments."
 [[ $config == /etc/home-gallery/update.conf ]] || die "Unexpected updater configuration path."
 [[ -f $config && $(stat -c %u "$config") == 0 ]] ||
     die "The updater configuration must be a root-owned file."
@@ -26,7 +42,7 @@ declare -A values=()
 while IFS='=' read -r key value || [[ -n ${key:-} ]]; do
     [[ -n ${key:-} ]] || continue
     case "$key" in
-        CHECKOUT_PATH|CHECKOUT_OWNER|EXPECTED_REMOTE|UPSTREAM_REMOTE|UPSTREAM_BRANCH)
+        ROOT_PATH|CHECKOUT_PATH|CHECKOUT_OWNER|EXPECTED_REMOTE|UPSTREAM_REMOTE|UPSTREAM_BRANCH)
             [[ ! ${values[$key]+present} ]] || die "Duplicate key in updater configuration: $key"
             values[$key]=$value
             ;;
@@ -36,12 +52,13 @@ while IFS='=' read -r key value || [[ -n ${key:-} ]]; do
     esac
 done < "$config"
 
+root=${values[ROOT_PATH]:-}
 checkout=${values[CHECKOUT_PATH]:-}
 checkout_owner=${values[CHECKOUT_OWNER]:-}
 configured_remote=${values[EXPECTED_REMOTE]:-}
 upstream_remote=${values[UPSTREAM_REMOTE]:-}
 upstream_branch=${values[UPSTREAM_BRANCH]:-}
-[[ -n $checkout && -n $checkout_owner && -n $upstream_branch ]] ||
+[[ -n $root && -n $checkout && -n $checkout_owner && -n $upstream_branch ]] ||
     die "The updater configuration is incomplete."
 [[ $configured_remote == "$expected_remote" && $upstream_remote == origin ]] ||
     die "The configured repository is not the expected HomeServerDev origin."
@@ -105,7 +122,7 @@ previous_working_directory=$(systemctl show --property=WorkingDirectory --value 
 [[ -n $previous_working_directory && -d $previous_working_directory ]] ||
     die "Could not identify the active release's working directory."
 previous_release=$(dirname -- "$previous_working_directory")
-[[ $previous_release == "$install_dir"/release.* ]] ||
+[[ $previous_release == "$root/code/releases"/release.* ]] ||
     die "The active service does not use a recognized HomeServerDev release."
 previous_exec_start=$(awk -F= '/^ExecStart=/ { count++; sub(/^ExecStart=/, ""); print } END { if (count != 1) exit 1 }' "$unit_file") ||
     die "Could not identify the current service executable."
@@ -113,7 +130,7 @@ case "$previous_exec_start" in
     "$previous_working_directory"/.venv/bin/python\ main.py)
         previous_python_environment=$previous_working_directory/.venv
         ;;
-    "$install_dir"/dependencies/python-*/bin/python\ main.py)
+    "$root/dependencies/python-"*/bin/python\ main.py)
         previous_python_environment=${previous_exec_start%/bin/python main.py}
         ;;
     *)
@@ -140,6 +157,14 @@ run_checkout_git merge --ff-only "$upstream_remote/$upstream_branch" ||
 [[ -z $(run_checkout_git status --porcelain --untracked-files=all) ]] ||
     die "The checkout became dirty after fast-forward; deployment stopped."
 
+# Check if the commit is already the active one
+current_commit=$(run_checkout_git rev-parse --short HEAD)
+previous_commit=$(basename "$previous_release" | sed -E 's/^[0-9]+-//')
+if [[ $current_commit == "$previous_commit" ]]; then
+    printf '\nNo update needed: the active release is already at commit %s.\n' "$current_commit"
+    exit 0
+fi
+
 architecture=$(dpkg --print-architecture)
 case "$architecture" in
     amd64) node_arch=x64; roleforge_arch=x86_64 ;;
@@ -148,8 +173,14 @@ case "$architecture" in
 esac
 roleforge_wheel="roleforge-${roleforge_version}-cp310-abi3-manylinux_2_34_${roleforge_arch}.whl"
 
-release=$(mktemp -d "$install_dir/release.XXXXXXXX")
-chmod 0755 "$release"
+releases_dir="$root/code/releases"
+counter_file="$root/storage/state/release-counter"
+release_counter=$(cat "$counter_file")
+release_counter=$((release_counter + 1))
+release_name=$(printf '%04d-%s' "$release_counter" "$current_commit")
+release="$releases_dir/$release_name"
+
+install -d -o root -g root -m 0755 "$release"
 mkdir -p "$release/server" "$release/clients/browser" "$release/rollback"
 cp "$checkout/server/main.py" "$release/server/"
 cp -R "$checkout/server/gallery" "$release/server/"
@@ -159,7 +190,10 @@ cp "$checkout/clients/browser"/{app.js,app.css,auth-form.js,crypto.js,index.html
     "$release/clients/browser/"
 
 node_path=
+dependencies_dir="$root/dependencies"
+shared_node_bin="$dependencies_dir/node/bin/node"
 for candidate in \
+    "$shared_node_bin" \
     "$previous_node_bin/node" \
     "$previous_release/node/bin/node" \
     /usr/local/bin/node \
@@ -193,19 +227,22 @@ if [[ -z $node_path ]]; then
         '$2 == archive { print; found=1 } END { if (!found) exit 1 }' SHASUMS256.txt |
         sha256sum --check --strict --status) ||
         die "The Node.js archive checksum did not match."
-    mkdir -p "$release/node"
-    tar -xJf "$release/$node_archive" -C "$release/node" --strip-components=1 ||
+    # Install Node.js to shared dependencies directory
+    install -d -o root -g root -m 0755 "$dependencies_dir/node"
+    tar -xJf "$release/$node_archive" -C "$dependencies_dir/node" --strip-components=1 ||
         die "Could not unpack the Node.js runtime."
     rm -f -- "$release/SHASUMS256.txt" "$release/$node_archive"
-    node_path=$release/node/bin/node
+    node_path=$dependencies_dir/node/bin/node
 fi
 node_bin=$(dirname -- "$node_path")
 node_major=$("$node_path" -p 'Number(process.versions.node.split(".")[0])')
 (( node_major >= minimum_node_major )) || die "Node.js $minimum_node_major or newer is required."
 command -v npm >/dev/null || [[ -x $node_bin/npm ]] || die "npm is required to build the browser client."
 export PATH="$node_bin:$PATH"
+# Symlink shared node into release for consistency
+ln -sfn "$node_bin" "$release/node"
 
-dependencies_dir=$install_dir/dependencies
+dependencies_dir="$root/dependencies"
 install -d -o root -g root -m 0755 "$dependencies_dir"
 browser_dependency_key() {
     python3 - "$1/package.json" "$1/package-lock.json" <<'PY'
@@ -228,7 +265,7 @@ PY
 }
 
 browser_key=$(browser_dependency_key "$checkout/clients/browser")
-browser_cache=$dependencies_dir/browser-${browser_key}-node${node_major}-${architecture}
+browser_cache=$dependencies_dir/frontend/browser-${browser_key}-node${node_major}-${architecture}
 browser_modules=
 if [[ -f $browser_cache/.complete ]]; then
     browser_modules=$browser_cache/node_modules
@@ -241,10 +278,10 @@ elif [[ -d $previous_release/clients/browser/node_modules &&
     fi
 fi
 if [[ -z $browser_modules ]]; then
-    browser_build=$(mktemp -d "$dependencies_dir/.browser-${browser_key}.XXXXXXXX")
+    browser_build=$(mktemp -d "$dependencies_dir/frontend/.browser-${browser_key}.XXXXXXXX")
     cp "$checkout/clients/browser"/{package.json,package-lock.json} "$browser_build/"
     step "Installing browser dependencies for the current lockfiles"
-    (cd "$browser_build" && npm ci --no-audit --no-fund --cache "$install_dir/npm-cache") ||
+    (cd "$browser_build" && npm ci --no-audit --no-fund --cache "$root/dependencies/npm-cache") ||
         die "Could not install browser dependencies from package-lock.json."
     printf '%s\n' "$browser_key" > "$browser_build/.complete"
     if [[ -e $browser_cache ]]; then
@@ -262,7 +299,7 @@ requirements_key=$(cat "$checkout/server/requirements.txt" |
     sha256sum | awk '{print $1}')
 python_version=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
 python_key="${requirements_key}-python${python_version}-${architecture}-roleforge${roleforge_version}"
-python_environment=$dependencies_dir/python-$python_key
+python_environment=$dependencies_dir/python/python-$python_key
 reuse_python_environment=false
 if [[ ! -f $python_environment/.home-gallery-complete ]]; then
     if "$previous_python_environment/bin/python" - "$checkout/server/requirements.txt" \
@@ -309,11 +346,11 @@ PY
     fi
 fi
 if [[ $reuse_python_environment != true && ! -f $python_environment/.home-gallery-complete ]]; then
-    python_build=$(mktemp -d "$dependencies_dir/.python-${python_key}.XXXXXXXX")
+    python_build=$(mktemp -d "$dependencies_dir/python/.python-${python_key}.XXXXXXXX")
     step "Preparing the Python environment for the current requirements"
     python3 -m venv "$python_build/.venv" ||
         die "Could not create the Python virtual environment."
-    PIP_CACHE_DIR="$install_dir/pip-cache" \
+    PIP_CACHE_DIR="$root/dependencies/pip-cache" \
         "$python_build/.venv/bin/python" -m pip install \
         -r "$checkout/server/requirements.txt" ||
         die "Could not install Python requirements."
@@ -321,7 +358,7 @@ if [[ $reuse_python_environment != true && ! -f $python_environment/.home-galler
         -o "$python_build/$roleforge_wheel" \
         "$roleforge_release/$roleforge_wheel" ||
         die "Could not fetch the pinned RoleForge wheel."
-    PIP_CACHE_DIR="$install_dir/pip-cache" \
+    PIP_CACHE_DIR="$root/dependencies/pip-cache" \
         "$python_build/.venv/bin/python" -m pip install --no-deps "$python_build/$roleforge_wheel" ||
         die "Could not install the pinned RoleForge wheel."
     "$python_build/.venv/bin/python" -m pip check ||
@@ -425,6 +462,9 @@ for _ in {1..20}; do
     sleep 1
 done
 [[ $healthy == true ]] || die "The new release failed its health check."
+
+# Update the release counter only after successful activation
+printf '%d\n' "$release_counter" > "$counter_file"
 
 activation_started=false
 printf '\nHomeServerDev updated successfully.\nRelease: %s\nPrevious release: %s\n' \
