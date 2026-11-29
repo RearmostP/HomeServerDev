@@ -39,7 +39,7 @@ config_mode=$(stat -c %a "$config")
 
 # Validate that the config path corresponds to the root
 expected_config="$root/storage/config/update.conf"
-if [[ $config != "$expected_config" && $config != "/etc/home-gallery/update.conf" ]]; then
+if [[ $config != "$expected_config" ]]; then
     printf 'Configuration file %s does not match root %s (expected %s)\n' "$config" "$root" "$expected_config" >&2
     exit 1
 fi
@@ -247,7 +247,7 @@ node_major=$("$node_path" -p 'Number(process.versions.node.split(".")[0])')
 (( node_major >= minimum_node_major )) || die "Node.js $minimum_node_major or newer is required."
 command -v npm >/dev/null || [[ -x $node_bin/npm ]] || die "npm is required to build the browser client."
 export PATH="$node_bin:$PATH"
-# Symlink shared node into release for consistency
+# Symlink shared node into release for consistency (replace any existing)
 ln -sfn "$node_bin" "$release/node"
 
 install -d -o root -g root -m 0755 "$dependencies_dir"
@@ -274,14 +274,23 @@ PY
 browser_key=$(browser_dependency_key "$checkout/clients/browser")
 browser_cache=$dependencies_dir/frontend/browser-${browser_key}-node${node_major}-${architecture}
 browser_modules=
+# Check shared location first
 if [[ -f $browser_cache/.complete ]]; then
     browser_modules=$browser_cache/node_modules
+# If not in shared location, check previous release and migrate to shared location if compatible
 elif [[ -d $previous_release/clients/browser/node_modules &&
         -f $previous_release/clients/browser/package.json &&
         -f $previous_release/clients/browser/package-lock.json ]]; then
     previous_browser_key=$(browser_dependency_key "$previous_release/clients/browser")
     if [[ $previous_browser_key == "$browser_key" ]]; then
-        browser_modules=$previous_release/clients/browser/node_modules
+        # Migrate from previous release to shared location
+        step "Migrating compatible browser dependencies from previous release to shared location"
+        if [[ -e $browser_cache ]]; then
+            mv "$browser_cache" "$browser_cache.incomplete.$(date +%s)"
+        fi
+        mv "$previous_release/clients/browser/node_modules" "$browser_cache"
+        printf '%s\n' "$browser_key" > "$browser_cache/.complete"
+        browser_modules=$browser_cache/node_modules
     fi
 fi
 if [[ -z $browser_modules ]]; then
@@ -308,48 +317,20 @@ python_version=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.v
 python_key="${requirements_key}-python${python_version}-${architecture}-roleforge${roleforge_version}"
 python_environment=$dependencies_dir/python/python-$python_key
 reuse_python_environment=false
+# Check shared location first
 if [[ ! -f $python_environment/.home-gallery-complete ]]; then
-    if "$previous_python_environment/bin/python" - "$checkout/server/requirements.txt" \
-        "$python_version" "$architecture" "$roleforge_version" <<'PY'
-import importlib.metadata
-import platform
-import subprocess
-import sys
-from pip._vendor.packaging.requirements import Requirement
-
-requirements_path, expected_python, expected_arch, expected_roleforge = sys.argv[1:]
-if ".".join(map(str, sys.version_info[:2])) != expected_python:
-    raise SystemExit(1)
-actual_arch = platform.machine().lower()
-if expected_arch == "amd64" and actual_arch not in {"x86_64", "amd64"}:
-    raise SystemExit(1)
-if expected_arch == "arm64" and actual_arch not in {"aarch64", "arm64"}:
-    raise SystemExit(1)
-try:
-    if importlib.metadata.version("roleforge") != expected_roleforge:
-        raise SystemExit(1)
-    with open(requirements_path, encoding="utf-8") as requirements_file:
-        requirements = [
-            Requirement(line.strip())
-            for line in requirements_file
-            if line.strip() and not line.lstrip().startswith("#")
-        ]
-    for requirement in requirements:
-        version = importlib.metadata.version(requirement.name)
-        if not requirement.specifier.contains(version, prereleases=True):
-            raise SystemExit(1)
-except (importlib.metadata.PackageNotFoundError, ValueError):
-    raise SystemExit(1)
-if subprocess.run(
-    [sys.executable, "-m", "pip", "check"],
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-).returncode:
-    raise SystemExit(1)
-PY
-    then
-        python_environment=$previous_python_environment
-        reuse_python_environment=true
+    # If not in shared location, check previous release and migrate to shared location if compatible
+    if [[ -f $previous_python_environment/.home-gallery-complete ]]; then
+        previous_python_key=$(cat "$previous_python_environment/.home-gallery-complete")
+        if [[ $previous_python_key == "$python_key" ]]; then
+            # Migrate from previous release to shared location
+            step "Migrating compatible Python environment from previous release to shared location"
+            if [[ -e $python_environment ]]; then
+                mv "$python_environment" "$python_environment.incomplete.$(date +%s)"
+            fi
+            mv "$previous_python_environment" "$python_environment"
+            reuse_python_environment=true
+        fi
     fi
 fi
 if [[ $reuse_python_environment != true && ! -f $python_environment/.home-gallery-complete ]]; then

@@ -47,7 +47,7 @@ class Settings:
         if not origin or not origin.startswith(("https://", "http://localhost:")):
             raise RuntimeError("Set GALLERY_ORIGIN to the exact HTTPS origin.")
 
-        # Support new layout: GALLERY_STORAGE_ROOT and GALLERY_STATE_ROOT env vars
+        # Support new layout: GALLERY_STORAGE_ROOT env var
         # Fall back to default_storage_root() for backward compatibility (Windows dev mode)
         env_storage_root = os.environ.get("GALLERY_STORAGE_ROOT")
         selected_storage_root = (

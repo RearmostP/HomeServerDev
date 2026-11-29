@@ -83,7 +83,13 @@ trap 'rm -rf -- "$scratch"' EXIT
 fetch() { curl --fail --silent --show-error --location --retry 2 --proto '=https' -o "$2" "$1"; }
 
 step "Creating directory layout under $root"
-sudo install -d -m 0755 "$code_dir" "$releases_dir" "$storage_dir" "$config_dir" "$state_dir" "$data_dir" "$dependencies_dir" "$python_deps_dir" "$node_deps_dir" "$frontend_deps_dir"
+# Create directories with proper ownership for shared dependencies
+# The installer user needs write access to staging areas; final locations are root-owned
+sudo install -d -m 0755 "$code_dir" "$releases_dir" "$storage_dir" "$config_dir" "$state_dir" "$data_dir" "$dependencies_dir"
+# Create python and frontend deps dirs owned by installer user for staging
+sudo install -d -m 0755 -o "$checkout_owner" -g "$checkout_owner" "$python_deps_dir" "$frontend_deps_dir"
+# Node.js deps dir is root-owned (installed via sudo)
+sudo install -d -m 0755 "$node_deps_dir"
 
 gallery_origin=${GALLERY_ORIGIN:-}
 if [[ -z $gallery_origin ]] && sudo test -s "$config_dir/gallery.env"; then
@@ -151,7 +157,8 @@ release="$releases_dir/$release_name"
 
 sudo install -d -m 0755 "$release"
 sudo chown "$(id -u):$(id -g)" "$release"
-mkdir -p "$release/server" "$release/clients/browser" "$release/node"
+# Do NOT create $release/node as a directory; it will be a symlink to shared node
+mkdir -p "$release/server" "$release/clients/browser"
 cp "$repo"/server/main.py "$release/server/"
 cp -R "$repo"/server/gallery "$release/server/"
 cp "$repo"/server/{requirements.txt,home-gallery-host-settings.rfg} "$release/server/"
@@ -168,11 +175,10 @@ fetch "$node_base/$archive" "$scratch/$archive"
         sha256sum --check --strict --status
 )
 # Install Node.js to shared dependencies directory
-sudo install -d -m 0755 "$node_deps_dir"
 sudo tar -xJf "$scratch/$archive" -C "$node_deps_dir" --strip-components=1
 sudo chown -hR root:root "$node_deps_dir"
 export PATH="$node_deps_dir/bin:$PATH"
-# Symlink node into release for consistency
+# Symlink node into release (not a directory)
 ln -s "$node_deps_dir" "$release/node"
 
 # Prepare shared Python environment (keyed by requirements + platform + roleforge)
@@ -182,6 +188,7 @@ architecture=$(dpkg --print-architecture)
 python_key="${requirements_key}-python${python_version}-${architecture}-roleforge${roleforge_version}"
 python_environment="$python_deps_dir/python-$python_key"
 if [[ ! -f $python_environment/.home-gallery-complete ]]; then
+    # Staging directory is created under python_deps_dir which is owned by installer user
     python_build=$(mktemp -d "$python_deps_dir/.python-${python_key}.XXXXXXXX")
     step "Preparing the shared Python environment for the current requirements"
     python3 -m venv "$python_build/.venv" ||
@@ -208,6 +215,8 @@ if [[ ! -f $python_environment/.home-gallery-complete ]]; then
     mv "$python_build/.venv" "$python_environment"
     rm -f -- "$python_build/$roleforge_wheel"
     rmdir "$python_build"
+    # Final location should be root-owned and readable by service
+    sudo chown -hR root:root "$python_environment"
 fi
 ln -s "$python_environment" "$release/server/.venv"
 
@@ -235,6 +244,7 @@ PY
 browser_key=$(browser_dependency_key "$repo/clients/browser")
 browser_cache="$frontend_deps_dir/browser-${browser_key}-node${node_major}-${architecture}"
 if [[ ! -f $browser_cache/.complete ]]; then
+    # Staging directory is created under frontend_deps_dir which is owned by installer user
     browser_build=$(mktemp -d "$frontend_deps_dir/.browser-${browser_key}.XXXXXXXX")
     cp "$repo/clients/browser"/{package.json,package-lock.json} "$browser_build/"
     step "Installing browser dependencies for the current lockfiles"
@@ -245,6 +255,8 @@ if [[ ! -f $browser_cache/.complete ]]; then
         mv "$browser_cache" "$browser_cache.incomplete.$(date +%s)"
     fi
     mv "$browser_build" "$browser_cache"
+    # Final location should be root-owned and readable by service
+    sudo chown -hR root:root "$browser_cache"
 fi
 browser_modules="$browser_cache/node_modules"
 ln -s "$browser_modules" "$release/clients/browser/node_modules"
@@ -303,7 +315,6 @@ EnvironmentFile=$config_dir/opaque.env
 EnvironmentFile=$config_dir/gallery.env
 Environment=GALLERY_TAILSCALE_ROLE=1
 Environment=GALLERY_STORAGE_ROOT=$data_dir
-Environment=GALLERY_STATE_ROOT=$state_dir
 Environment=PATH=$node_deps_dir/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=$release/server/.venv/bin/python main.py
 Restart=on-failure
@@ -313,6 +324,12 @@ PrivateTmp=true
 ProtectHome=read-only
 ProtectSystem=strict
 ReadWritePaths=$state_dir $data_dir $config_dir
+# Grant traversal access to the installation root so the service can reach
+# storage/ and dependencies/ under it. The root is expected to be a dedicated
+# directory (not /home itself), so we allow read-only access to its parent.
+# If root is /home/user/my-server, we need access to /home/user/my-server.
+# Use BindReadOnlyPaths for precise access.
+BindReadOnlyPaths=$root
 
 [Install]
 WantedBy=multi-user.target
@@ -356,6 +373,13 @@ UPSTREAM_BRANCH=$checkout_branch
 CONFIG
 sudo install -o root -g root -m 0644 "$scratch/update.conf" "$config_dir/update.conf"
 
+# Also write a small pointer file at a fixed location so the wrapper can find the config
+# without relying on HOME_GALLERY_ROOT env var. The pointer is at /etc/home-gallery/root-path
+# and contains the installation root. This is the only file in /etc/home-gallery/.
+sudo install -d -m 0755 /etc/home-gallery
+printf '%s\n' "$root" > "$scratch/root-path"
+sudo install -o root -g root -m 0644 "$scratch/root-path" /etc/home-gallery/root-path
+
 cat > "$scratch/update-version" <<'WRAPPER'
 #!/usr/bin/env bash
 set -Eeuo pipefail
@@ -365,42 +389,30 @@ if [[ $EUID -ne 0 ]]; then
 fi
 [[ $# -eq 0 ]] || { printf 'Usage: update-version\n' >&2; exit 2; }
 
-# The config file lives under the installation root's storage/config
-# We find it by reading the ROOT_PATH from the config itself, but we need
-# a starting point. The wrapper is installed at /usr/local/bin/update-version
-# and the config is at <root>/storage/config/update.conf.
-# We can't know <root> without reading the config, so we use a convention:
-# the config is at /etc/home-gallery/update.conf for backward compatibility
-# OR at <root>/storage/config/update.conf. We try both.
-config_candidates=(
-    "/etc/home-gallery/update.conf"
-)
-# If ROOT_PATH is set in environment (for testing), use it
-if [[ -n ${HOME_GALLERY_ROOT:-} ]]; then
-    config_candidates=("$HOME_GALLERY_ROOT/storage/config/update.conf" "${config_candidates[@]}")
+# The config file lives under the installation root's storage/config.
+# We find the root via /etc/home-gallery/root-path (written by installer).
+root_pointer=/etc/home-gallery/root-path
+[[ -r $root_pointer ]] || { printf 'Missing root pointer: %s\n' "$root_pointer" >&2; exit 1; }
+root=$(cat "$root_pointer")
+root=$(printf '%s' "$root" | tr -d '\n\r')
+[[ -n $root && -d $root ]] || { printf 'Invalid root path in %s: %s\n' "$root_pointer" "$root" >&2; exit 1; }
+
+config="$root/storage/config/update.conf"
+[[ -r $config ]] || { printf 'Missing updater configuration: %s\n' "$config" >&2; exit 1; }
+
+# Validate that the config's ROOT_PATH matches the root pointer
+config_root=$(sed -n 's/^ROOT_PATH=//p' "$config")
+config_root=$(printf '%s' "$config_root" | tr -d '\n\r')
+if [[ $config_root != "$root" ]]; then
+    printf 'Configuration ROOT_PATH (%s) does not match root pointer (%s)\n' "$config_root" "$root" >&2
+    exit 1
 fi
 
-config=
-for candidate in "${config_candidates[@]}"; do
-    if [[ -r $candidate ]]; then
-        config=$candidate
-        break
-    fi
-done
-[[ -n $config ]] || { printf 'Missing updater configuration. Tried: %s\n' "${config_candidates[*]}" >&2; exit 1; }
-
-root=$(sed -n 's/^ROOT_PATH=//p' "$config")
 checkout=$(sed -n 's/^CHECKOUT_PATH=//p' "$config")
 [[ -n $root && -n $checkout && -f "$checkout/scripts/update-server.sh" ]] || {
     printf 'Saved HomeServerDev root, checkout, or updater is unavailable.\n' >&2
     exit 1
 }
-# Validate that the config path corresponds to the root
-expected_config="$root/storage/config/update.conf"
-if [[ $config != "$expected_config" && $config != "/etc/home-gallery/update.conf" ]]; then
-    printf 'Configuration file %s does not match root %s (expected %s)\n' "$config" "$root" "$expected_config" >&2
-    exit 1
-fi
 exec /bin/bash "$checkout/scripts/update-server.sh" --config "$config" --root "$root"
 WRAPPER
 sudo install -d -o root -g root -m 0755 /usr/local/bin

@@ -722,18 +722,25 @@ class InstallerUpdaterTests(unittest.TestCase):
         self.assertIn('"$config_dir/update.conf"', installer)
 
     def test_updater_wrapper_uses_config_under_root(self):
-        """Wrapper should read config from <root>/storage/config/update.conf."""
+        """Wrapper should read config from <root>/storage/config/update.conf via root pointer."""
         installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
-        # Check wrapper looks for config at root/storage/config/update.conf
-        self.assertIn('expected_config="$root/storage/config/update.conf"', installer)
-        # Check wrapper validates config path matches root
-        self.assertIn('config != "$expected_config"', installer)
+        # Check wrapper uses root pointer at /etc/home-gallery/root-path
+        self.assertIn('root_pointer=/etc/home-gallery/root-path', installer)
+        # Check wrapper reads root from pointer
+        self.assertIn('root=$(cat "$root_pointer")', installer)
+        # Check wrapper constructs config path from root
+        self.assertIn('config="$root/storage/config/update.conf"', installer)
+        # Check wrapper validates config's ROOT_PATH matches root pointer
+        self.assertIn('config_root=$(sed', installer)
+        self.assertIn('config_root != "$root"', installer)
 
     def test_updater_validates_config_path_matches_root(self):
         """Updater should validate that config path corresponds to root."""
         updater = (REPOSITORY_ROOT / "scripts" / "update-server.sh").read_text(encoding="utf-8")
         self.assertIn('expected_config="$root/storage/config/update.conf"', updater)
         self.assertIn('config != "$expected_config"', updater)
+        # Should no longer accept /etc/home-gallery/update.conf
+        self.assertNotIn('/etc/home-gallery/update.conf', updater)
 
     def test_release_naming_numbered_hash_format(self):
         """Releases should be named with numbered-hash format (e.g., 0001-92a0f82)."""
@@ -885,6 +892,82 @@ class InstallerUpdaterTests(unittest.TestCase):
         self.assertIn('sudo install -d', installer)
         # Updater doesn't touch storage
         self.assertNotIn('storage', updater.lower().replace('storage_dir', '').replace('storage/', ''))
+
+    def test_wrapper_config_discovery_via_root_pointer(self):
+        """Wrapper should discover config via /etc/home-gallery/root-path pointer."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        # Installer writes root pointer
+        self.assertIn('/etc/home-gallery/root-path', installer)
+        self.assertIn('root=$(cat "$root_pointer")', installer)
+        # Wrapper doesn't rely on HOME_GALLERY_ROOT env var (check in wrapper section)
+        wrapper_section = installer[installer.find('cat > "$scratch/update-version"'):]
+        self.assertNotIn('HOME_GALLERY_ROOT', wrapper_section)
+
+    def test_initial_install_permissions_shared_dependencies(self):
+        """Initial install should create shared deps with safe ownership for staging."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        # python_deps_dir and frontend_deps_dir created with installer user ownership
+        self.assertIn('-o "$checkout_owner" -g "$checkout_owner" "$python_deps_dir" "$frontend_deps_dir"', installer)
+        # node_deps_dir is root-owned (installed via sudo)
+        self.assertIn('sudo install -d -m 0755 "$node_deps_dir"', installer)
+        # Staging uses mktemp under user-owned dirs
+        self.assertIn('mktemp -d "$python_deps_dir/', installer)
+        self.assertIn('mktemp -d "$frontend_deps_dir/', installer)
+        # Final locations chowned to root:root
+        self.assertIn('sudo chown -hR root:root "$python_environment"', installer)
+        self.assertIn('sudo chown -hR root:root "$browser_cache"', installer)
+
+    def test_nodejs_release_link_and_path(self):
+        """Release should symlink to shared Node.js; systemd PATH should point to shared location."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        # Does NOT create $release/node as directory
+        self.assertNotIn('mkdir -p "$release/server" "$release/clients/browser" "$release/node"', installer)
+        # Creates symlink to shared node
+        self.assertIn('ln -s "$node_deps_dir" "$release/node"', installer)
+        # systemd PATH uses shared node_deps_dir/bin
+        self.assertIn('Environment=PATH=$node_deps_dir/bin:/usr/local/bin:/usr/bin:/bin', installer)
+        # Updater recognizes shared node location
+        updater = (REPOSITORY_ROOT / "scripts" / "update-server.sh").read_text(encoding="utf-8")
+        self.assertIn('shared_node_bin="$dependencies_dir/node/bin/node"', updater)
+        self.assertIn('ln -sfn "$node_bin" "$release/node"', updater)
+
+    def test_dependency_reuse_from_shared_not_old_releases(self):
+        """Compatible deps should be reused from shared location, not old releases."""
+        updater = (REPOSITORY_ROOT / "scripts" / "update-server.sh").read_text(encoding="utf-8")
+        # Browser deps: check shared location first
+        self.assertIn('browser_cache=$dependencies_dir/frontend/browser-', updater)
+        self.assertIn('if [[ -f $browser_cache/.complete ]]; then', updater)
+        self.assertIn('browser_modules=$browser_cache/node_modules', updater)
+        # If found in previous release, migrate to shared location (not symlink)
+        self.assertIn('Migrating compatible browser dependencies from previous release to shared location', updater)
+        self.assertIn('mv "$previous_release/clients/browser/node_modules" "$browser_cache"', updater)
+        # Python env: check shared location first
+        self.assertIn('python_environment=$dependencies_dir/python/python-$python_key', updater)
+        self.assertIn('if [[ ! -f $python_environment/.home-gallery-complete ]]; then', updater)
+        # If found in previous release, migrate to shared location (not symlink)
+        self.assertIn('Migrating compatible Python environment from previous release to shared location', updater)
+        self.assertIn('mv "$previous_python_environment" "$python_environment"', updater)
+        # Normal reuse path uses shared location, not old releases
+        # The elif branch for previous release should only be for migration
+        self.assertIn('elif [[ -d $previous_release/clients/browser/node_modules', updater)
+        # After migration, symlink points to shared location
+        self.assertIn('ln -s "$browser_modules" "$release/clients/browser/node_modules"', updater)
+        self.assertIn('ln -s "$python_environment" "$release/server/.venv"', updater)
+
+    def test_gallery_state_root_removed_from_service(self):
+        """GALLERY_STATE_ROOT should not be set in systemd service (unused)."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        # GALLERY_STATE_ROOT removed from Environment=
+        self.assertNotIn('GALLERY_STATE_ROOT', installer)
+        # Tailscale state path comes from RoleForge settings file
+        self.assertIn('state_dir = "$state_dir/tailscale"', installer)
+
+    def test_service_traversal_access_via_bindreadonlypaths(self):
+        """Service should have traversal access to installation root via BindReadOnlyPaths."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        self.assertIn('BindReadOnlyPaths=$root', installer)
+        # ProtectHome=read-only alone is not sufficient for traversal
+        self.assertIn('ProtectHome=read-only', installer)
 
 
 if __name__ == "__main__":
