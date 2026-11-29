@@ -32,11 +32,17 @@ done
 
 [[ $EUID -eq 0 ]] || die "Run through the installed update-version command."
 [[ -n $config && -n $root ]] || die "This script requires --config and --root arguments."
-[[ $config == /etc/home-gallery/update.conf ]] || die "Unexpected updater configuration path."
 [[ -f $config && $(stat -c %u "$config") == 0 ]] ||
     die "The updater configuration must be a root-owned file."
 config_mode=$(stat -c %a "$config")
 (( (8#$config_mode & 022) == 0 )) || die "The updater configuration must not be group- or world-writable."
+
+# Validate that the config path corresponds to the root
+expected_config="$root/storage/config/update.conf"
+if [[ $config != "$expected_config" && $config != "/etc/home-gallery/update.conf" ]]; then
+    printf 'Configuration file %s does not match root %s (expected %s)\n' "$config" "$root" "$expected_config" >&2
+    exit 1
+fi
 
 declare -A values=()
 while IFS='=' read -r key value || [[ -n ${key:-} ]]; do
@@ -122,15 +128,17 @@ previous_working_directory=$(systemctl show --property=WorkingDirectory --value 
 [[ -n $previous_working_directory && -d $previous_working_directory ]] ||
     die "Could not identify the active release's working directory."
 previous_release=$(dirname -- "$previous_working_directory")
-[[ $previous_release == "$root/code/releases"/release.* ]] ||
+# Recognize both old release.* and new numbered-hash format (e.g., 0001-92a0f82)
+if [[ ! $previous_release == "$root/code/releases"/release.* && ! $previous_release == "$root/code/releases"/[0-9][0-9][0-9][0-9]-* ]]; then
     die "The active service does not use a recognized HomeServerDev release."
+fi
 previous_exec_start=$(awk -F= '/^ExecStart=/ { count++; sub(/^ExecStart=/, ""); print } END { if (count != 1) exit 1 }' "$unit_file") ||
     die "Could not identify the current service executable."
 case "$previous_exec_start" in
     "$previous_working_directory"/.venv/bin/python\ main.py)
         previous_python_environment=$previous_working_directory/.venv
         ;;
-    "$root/dependencies/python-"*/bin/python\ main.py)
+    "$root/dependencies/python/"*/bin/python\ main.py)
         previous_python_environment=${previous_exec_start%/bin/python main.py}
         ;;
     *)
@@ -189,9 +197,9 @@ cp "$checkout/server/requirements.txt" "$release/server/"
 cp "$checkout/clients/browser"/{app.js,app.css,auth-form.js,crypto.js,index.html,opaque-server.mjs,package.json,package-lock.json} \
     "$release/clients/browser/"
 
-node_path=
 dependencies_dir="$root/dependencies"
 shared_node_bin="$dependencies_dir/node/bin/node"
+node_path=
 for candidate in \
     "$shared_node_bin" \
     "$previous_node_bin/node" \
@@ -242,7 +250,6 @@ export PATH="$node_bin:$PATH"
 # Symlink shared node into release for consistency
 ln -sfn "$node_bin" "$release/node"
 
-dependencies_dir="$root/dependencies"
 install -d -o root -g root -m 0755 "$dependencies_dir"
 browser_dependency_key() {
     python3 - "$1/package.json" "$1/package-lock.json" <<'PY'
@@ -373,6 +380,27 @@ if [[ $reuse_python_environment != true && ! -f $python_environment/.home-galler
     rmdir "$python_build"
 fi
 ln -s "$python_environment" "$release/server/.venv"
+
+# Render release-specific RoleForge settings with paths under the installation root
+config_dir="$root/storage/config"
+state_dir="$root/storage/state"
+cat > "$release/rollback/home-gallery-host-settings.rfg" <<RFG
+@role Tailscale
+env_file = "$config_dir/tailscale.env"
+
+connect.settings {
+  hostname = "home-gallery"
+  auth_key = ""
+  state_dir = "$state_dir/tailscale"
+}
+
+proxy.settings {
+  https = true
+  target = "http://127.0.0.1:8000"
+  listen_port = 443
+}
+RFG
+cp "$release/rollback/home-gallery-host-settings.rfg" "$release/server/home-gallery-host-settings.rfg"
 
 awk \
     -v old_working_directory="$previous_working_directory" \

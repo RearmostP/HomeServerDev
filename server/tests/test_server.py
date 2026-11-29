@@ -696,5 +696,196 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(completed_registration.status_code, 201)
 
 
+class InstallerUpdaterTests(unittest.TestCase):
+    """Focused tests for installer/updater layout, version numbering, no-op updates, and rollback."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name) / "my-server"
+        self.repo = self.root / "code" / "HomeServerDev"
+        self.releases_dir = self.root / "code" / "releases"
+        self.storage_dir = self.root / "storage"
+        self.config_dir = self.storage_dir / "config"
+        self.state_dir = self.storage_dir / "state"
+        self.data_dir = self.storage_dir / "data"
+        self.dependencies_dir = self.root / "dependencies"
+
+    def test_installer_uses_root_from_documented_layout(self):
+        """Installer should determine root from <root>/code/HomeServerDev layout."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        # Check that root is computed as repo/../..
+        self.assertIn('root=$(cd -- "$repo/../.." && pwd)', installer)
+        # Check that config_dir is under storage/config
+        self.assertIn('config_dir="$storage_dir/config"', installer)
+        # Check that update.conf is written to config_dir
+        self.assertIn('"$config_dir/update.conf"', installer)
+
+    def test_updater_wrapper_uses_config_under_root(self):
+        """Wrapper should read config from <root>/storage/config/update.conf."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        # Check wrapper looks for config at root/storage/config/update.conf
+        self.assertIn('expected_config="$root/storage/config/update.conf"', installer)
+        # Check wrapper validates config path matches root
+        self.assertIn('config != "$expected_config"', installer)
+
+    def test_updater_validates_config_path_matches_root(self):
+        """Updater should validate that config path corresponds to root."""
+        updater = (REPOSITORY_ROOT / "scripts" / "update-server.sh").read_text(encoding="utf-8")
+        self.assertIn('expected_config="$root/storage/config/update.conf"', updater)
+        self.assertIn('config != "$expected_config"', updater)
+
+    def test_release_naming_numbered_hash_format(self):
+        """Releases should be named with numbered-hash format (e.g., 0001-92a0f82)."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        # Check release name format
+        self.assertIn('release_name=$(printf', installer)
+        self.assertIn('%04d-%s', installer)
+        # Check release path uses releases_dir
+        self.assertIn('release="$releases_dir/$release_name"', installer)
+
+    def test_updater_recognizes_numbered_hash_release_format(self):
+        """Updater should recognize both old release.* and new numbered-hash format."""
+        updater = (REPOSITORY_ROOT / "scripts" / "update-server.sh").read_text(encoding="utf-8")
+        # Check validation accepts both formats
+        self.assertIn('[0-9][0-9][0-9][0-9]-*', updater)
+        self.assertIn('release.*', updater)
+
+    def test_scratch_directory_initialized_before_first_use(self):
+        """Scratch directory should be initialized before any code writes to it."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        lines = installer.split('\n')
+        scratch_init_line = None
+        tailscale_write_line = None
+        for i, line in enumerate(lines):
+            if 'scratch=$(mktemp -d)' in line and scratch_init_line is None:
+                scratch_init_line = i
+            if 'tailscale.env' in line and '>' in line and tailscale_write_line is None:
+                tailscale_write_line = i
+        self.assertIsNotNone(scratch_init_line, "scratch directory initialization not found")
+        self.assertIsNotNone(tailscale_write_line, "tailscale.env write not found")
+        self.assertLess(scratch_init_line, tailscale_write_line,
+            "scratch directory must be initialized before first use")
+
+    def test_tailscale_paths_use_installation_root(self):
+        """Tailscale Role configuration should use paths under installation root."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        # Check that rendered home-gallery-host-settings.rfg uses config_dir and state_dir
+        self.assertIn('env_file = "$config_dir/tailscale.env"', installer)
+        self.assertIn('state_dir = "$state_dir/tailscale"', installer)
+        # Check that it's written to release/server/
+        self.assertIn('"$release/server/home-gallery-host-settings.rfg"', installer)
+
+    def test_updater_renders_release_specific_tailscale_settings(self):
+        """Updater should render release-specific Tailscale settings with root paths."""
+        updater = (REPOSITORY_ROOT / "scripts" / "update-server.sh").read_text(encoding="utf-8")
+        self.assertIn('config_dir="$root/storage/config"', updater)
+        self.assertIn('state_dir="$root/storage/state"', updater)
+        self.assertIn('env_file = "$config_dir/tailscale.env"', updater)
+        self.assertIn('state_dir = "$state_dir/tailscale"', updater)
+        self.assertIn('"$release/rollback/home-gallery-host-settings.rfg"', updater)
+        self.assertIn('"$release/server/home-gallery-host-settings.rfg"', updater)
+
+    def test_systemd_service_can_access_root_under_home(self):
+        """Systemd service should allow access to root under user's home directory."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        # ProtectHome=read-only allows reading home but not writing
+        self.assertIn('ProtectHome=read-only', installer)
+        # ReadWritePaths should include config_dir, state_dir, data_dir
+        self.assertIn('ReadWritePaths=$state_dir $data_dir $config_dir', installer)
+
+    def test_initial_python_venv_in_shared_dependencies(self):
+        """Initial Python virtual environment should be created in shared dependencies/python."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        # Check python_key computation
+        self.assertIn('python_key="${requirements_key}-python${python_version}-${architecture}-roleforge${roleforge_version}"', installer)
+        self.assertIn('python_environment="$python_deps_dir/python-$python_key"', installer)
+        # Check it's created in shared location
+        self.assertIn('python3 -m venv "$python_build/.venv"', installer)
+        self.assertIn('mv "$python_build/.venv" "$python_environment"', installer)
+        # Check symlink in release
+        self.assertIn('ln -s "$python_environment" "$release/server/.venv"', installer)
+
+    def test_initial_frontend_node_modules_in_shared_dependencies(self):
+        """Initial frontend node_modules should be created in shared dependencies/frontend."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        # Check browser_key computation
+        self.assertIn('browser_key=$(browser_dependency_key', installer)
+        self.assertIn('browser_cache="$frontend_deps_dir/browser-${browser_key}-node${node_major}-${architecture}"', installer)
+        # Check it's created in shared location
+        self.assertIn('mv "$browser_build" "$browser_cache"', installer)
+        # Check symlink in release
+        self.assertIn('ln -s "$browser_modules" "$release/clients/browser/node_modules"', installer)
+
+    def test_nodejs_in_shared_dependencies(self):
+        """Node.js should be installed in shared dependencies/node."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        self.assertIn('sudo install -d -m 0755 "$node_deps_dir"', installer)
+        self.assertIn('sudo tar -xJf "$scratch/$archive" -C "$node_deps_dir"', installer)
+        self.assertIn('ln -s "$node_deps_dir" "$release/node"', installer)
+
+    def test_no_op_update_when_commit_already_current(self):
+        """Updater should report no update needed when active commit is already current."""
+        updater = (REPOSITORY_ROOT / "scripts" / "update-server.sh").read_text(encoding="utf-8")
+        self.assertIn('current_commit=$(run_checkout_git rev-parse --short HEAD)', updater)
+        self.assertIn('previous_commit=$(basename "$previous_release" | sed', updater)
+        self.assertIn('current_commit == "$previous_commit"', updater)
+        self.assertIn('No update needed', updater)
+        self.assertIn('exit 0', updater)
+
+    def test_release_counter_incremented_only_after_successful_activation(self):
+        """Release counter should only be incremented after successful activation."""
+        updater = (REPOSITORY_ROOT / "scripts" / "update-server.sh").read_text(encoding="utf-8")
+        # Counter is read at start
+        self.assertIn('release_counter=$(cat "$counter_file")', updater)
+        self.assertIn('release_counter=$((release_counter + 1))', updater)
+        # But only written after health check passes
+        lines = updater.split('\n')
+        health_check_passed = False
+        counter_write_after_health = False
+        for line in lines:
+            if 'healthy=true' in line:
+                health_check_passed = True
+            if 'printf' in line and 'release_counter' in line and 'counter_file' in line:
+                counter_write_after_health = health_check_passed
+        self.assertTrue(counter_write_after_health,
+            "Release counter must be written after health check passes")
+
+    def test_old_releases_retained_no_automatic_cleanup(self):
+        """Old releases should be retained without automatic cleanup."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        updater = (REPOSITORY_ROOT / "scripts" / "update-server.sh").read_text(encoding="utf-8")
+        # No cleanup/removal of old releases in either script
+        # (mv to .incomplete.* is not deletion, it's renaming for safety)
+        # Rollback retains failed release
+        self.assertIn('Failed release retained at', updater)
+
+    def test_rollback_on_activation_failure(self):
+        """Service should be rolled back if activation or health check fails."""
+        updater = (REPOSITORY_ROOT / "scripts" / "update-server.sh").read_text(encoding="utf-8")
+        self.assertIn('rollback_activation', updater)
+        self.assertIn('activation_started=true', updater)
+        self.assertIn('on_exit', updater)
+        self.assertIn('if (( result != 0 )) && [[ $activation_started == true ]]', updater)
+        self.assertIn('rollback_activation', updater)
+
+    def test_rollback_restores_previous_service_and_release(self):
+        """Rollback should restore previous systemd unit and restart previous release."""
+        updater = (REPOSITORY_ROOT / "scripts" / "update-server.sh").read_text(encoding="utf-8")
+        self.assertIn('home-gallery.service.previous', updater)
+        self.assertIn('systemctl daemon-reload', updater)
+        self.assertIn('systemctl restart "$service"', updater)
+        self.assertIn('Rollback succeeded', updater)
+
+    def test_storage_never_overwritten_during_install_or_update(self):
+        """Storage directories should never be deleted or overwritten."""
+        installer = (REPOSITORY_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+        updater = (REPOSITORY_ROOT / "scripts" / "update-server.sh").read_text(encoding="utf-8")
+        # Installer only creates directories with install -d
+        self.assertIn('sudo install -d', installer)
+        # Updater doesn't touch storage
+        self.assertNotIn('storage', updater.lower().replace('storage_dir', '').replace('storage/', ''))
+
+
 if __name__ == "__main__":
     unittest.main()

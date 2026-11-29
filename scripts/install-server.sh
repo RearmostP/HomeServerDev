@@ -77,6 +77,11 @@ python_deps_dir="$dependencies_dir/python"
 node_deps_dir="$dependencies_dir/node"
 frontend_deps_dir="$dependencies_dir/frontend"
 
+# Initialize scratch directory early for any temporary file writes
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+fetch() { curl --fail --silent --show-error --location --retry 2 --proto '=https' -o "$2" "$1"; }
+
 step "Creating directory layout under $root"
 sudo install -d -m 0755 "$code_dir" "$releases_dir" "$storage_dir" "$config_dir" "$state_dir" "$data_dir" "$dependencies_dir" "$python_deps_dir" "$node_deps_dir" "$frontend_deps_dir"
 
@@ -130,10 +135,6 @@ fi
 sudo chown root:"$service_group" "$config_dir/tailscale.env"
 sudo chmod 0640 "$config_dir/tailscale.env"
 
-scratch=$(mktemp -d)
-trap 'rm -rf -- "$scratch"' EXIT
-fetch() { curl --fail --silent --show-error --location --retry 2 --proto '=https' -o "$2" "$1"; }
-
 # Read or initialize release counter
 counter_file="$state_dir/release-counter"
 if sudo test -f "$counter_file"; then
@@ -173,35 +174,120 @@ sudo chown -hR root:root "$node_deps_dir"
 export PATH="$node_deps_dir/bin:$PATH"
 # Symlink node into release for consistency
 ln -s "$node_deps_dir" "$release/node"
-(
-    cd "$release/clients/browser"
-    npm ci --no-audit --no-fund
-    npm run build
-    if ! sudo test -s "$config_dir/opaque.env"; then
-        setup=$(node --input-type=module <<'JS'
+
+# Prepare shared Python environment (keyed by requirements + platform + roleforge)
+requirements_key=$(cat "$repo/server/requirements.txt" | sha256sum | awk '{print $1}')
+python_version=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+architecture=$(dpkg --print-architecture)
+python_key="${requirements_key}-python${python_version}-${architecture}-roleforge${roleforge_version}"
+python_environment="$python_deps_dir/python-$python_key"
+if [[ ! -f $python_environment/.home-gallery-complete ]]; then
+    python_build=$(mktemp -d "$python_deps_dir/.python-${python_key}.XXXXXXXX")
+    step "Preparing the shared Python environment for the current requirements"
+    python3 -m venv "$python_build/.venv" ||
+        die "Could not create the Python virtual environment."
+    PIP_CACHE_DIR="$dependencies_dir/pip-cache" \
+        "$python_build/.venv/bin/python" -m pip install \
+        -r "$repo/server/requirements.txt" ||
+        die "Could not install Python requirements."
+    roleforge_url="${roleforge_release}/${roleforge_wheel}"
+    if ! curl --fail --silent --show-error --location --retry 2 --proto '=https' \
+        -o "$python_build/$roleforge_wheel" "$roleforge_url"; then
+        die "RoleForge ${roleforge_version} Wheel asset is unavailable: $roleforge_wheel"
+    fi
+    PIP_CACHE_DIR="$dependencies_dir/pip-cache" \
+        "$python_build/.venv/bin/python" -m pip install --no-deps "$python_build/$roleforge_wheel" ||
+        die "Could not install the pinned RoleForge wheel."
+    "$python_build/.venv/bin/python" -m pip check ||
+        die "The Python environment has incompatible dependencies."
+    printf '%s\n' "$python_key" > "$python_build/.venv/.home-gallery-complete"
+    chmod -R a+rX "$python_build/.venv"
+    if [[ -e $python_environment ]]; then
+        mv "$python_environment" "$python_environment.incomplete.$(date +%s)"
+    fi
+    mv "$python_build/.venv" "$python_environment"
+    rm -f -- "$python_build/$roleforge_wheel"
+    rmdir "$python_build"
+fi
+ln -s "$python_environment" "$release/server/.venv"
+
+# Prepare shared frontend dependencies (keyed by lockfile + Node major + architecture)
+node_major=$("$node_deps_dir/bin/node" -p 'Number(process.versions.node.split(".")[0])')
+browser_dependency_key() {
+    python3 - "$1/package.json" "$1/package-lock.json" <<'PY'
+import hashlib
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as package_file:
+    package = json.load(package_file)
+dependencies = {
+    name: package.get(name, {})
+    for name in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+}
+digest = hashlib.sha256(json.dumps(dependencies, sort_keys=True).encode())
+with open(sys.argv[2], "rb") as lock_file:
+    for block in iter(lambda: lock_file.read(1024 * 1024), b""):
+        digest.update(block)
+print(digest.hexdigest())
+PY
+}
+browser_key=$(browser_dependency_key "$repo/clients/browser")
+browser_cache="$frontend_deps_dir/browser-${browser_key}-node${node_major}-${architecture}"
+if [[ ! -f $browser_cache/.complete ]]; then
+    browser_build=$(mktemp -d "$frontend_deps_dir/.browser-${browser_key}.XXXXXXXX")
+    cp "$repo/clients/browser"/{package.json,package-lock.json} "$browser_build/"
+    step "Installing browser dependencies for the current lockfiles"
+    (cd "$browser_build" && npm ci --no-audit --no-fund --cache "$dependencies_dir/npm-cache") ||
+        die "Could not install browser dependencies from package-lock.json."
+    printf '%s\n' "$browser_key" > "$browser_build/.complete"
+    if [[ -e $browser_cache ]]; then
+        mv "$browser_cache" "$browser_cache.incomplete.$(date +%s)"
+    fi
+    mv "$browser_build" "$browser_cache"
+fi
+browser_modules="$browser_cache/node_modules"
+ln -s "$browser_modules" "$release/clients/browser/node_modules"
+step "Building the browser client"
+(cd "$release/clients/browser" && npm run build) ||
+    die "The browser client build failed."
+
+if ! sudo test -s "$config_dir/opaque.env"; then
+    setup=$(node --input-type=module <<'JS'
 import * as opaque from "@serenity-kit/opaque";
 await opaque.ready;
 process.stdout.write(opaque.server.createSetup());
 JS
 )
-        [[ $setup =~ ^[A-Za-z0-9_+/=-]+$ ]] || die "Could not generate the OPAQUE setup."
-        (umask 077; printf 'OPAQUE_SERVER_SETUP=%s\n' "$setup" > "$scratch/opaque.env")
-        sudo install -m 0600 "$scratch/opaque.env" "$config_dir/opaque.env"
-    fi
-)
-python3 -m venv "$release/server/.venv"
-"$release/server/.venv/bin/python" -m pip install -r "$release/server/requirements.txt"
-roleforge_url="${roleforge_release}/${roleforge_wheel}"
-if ! curl --fail --silent --show-error --location --retry 2 --proto '=https' \
-    -o "$scratch/$roleforge_wheel" "$roleforge_url"; then
-    die "RoleForge ${roleforge_version} Wheel asset is unavailable: $roleforge_wheel"
+    [[ $setup =~ ^[A-Za-z0-9_+/=-]+$ ]] || die "Could not generate the OPAQUE setup."
+    (umask 077; printf 'OPAQUE_SERVER_SETUP=%s\n' "$setup" > "$scratch/opaque.env")
+    sudo install -m 0600 "$scratch/opaque.env" "$config_dir/opaque.env"
 fi
-"$release/server/.venv/bin/python" -m pip install --no-deps "$scratch/$roleforge_wheel"
+
 sudo chown -hR root:root "$release"
 sudo chmod 0755 "$release"
 
 printf 'GALLERY_ORIGIN=%s\n' "$gallery_origin" > "$scratch/gallery.env"
 sudo install -m 0600 "$scratch/gallery.env" "$config_dir/gallery.env"
+
+# Render release-specific RoleForge settings with paths under the installation root
+cat > "$scratch/home-gallery-host-settings.rfg" <<RFG
+@role Tailscale
+env_file = "$config_dir/tailscale.env"
+
+connect.settings {
+  hostname = "home-gallery"
+  auth_key = ""
+  state_dir = "$state_dir/tailscale"
+}
+
+proxy.settings {
+  https = true
+  target = "http://127.0.0.1:8000"
+  listen_port = 443
+}
+RFG
+sudo install -m 0644 "$scratch/home-gallery-host-settings.rfg" "$release/server/home-gallery-host-settings.rfg"
 
 cat > "$scratch/home-gallery.service" <<UNIT
 [Unit]
@@ -218,15 +304,15 @@ EnvironmentFile=$config_dir/gallery.env
 Environment=GALLERY_TAILSCALE_ROLE=1
 Environment=GALLERY_STORAGE_ROOT=$data_dir
 Environment=GALLERY_STATE_ROOT=$state_dir
-Environment=PATH=$release/node/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=$node_deps_dir/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=$release/server/.venv/bin/python main.py
 Restart=on-failure
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectHome=true
+ProtectHome=read-only
 ProtectSystem=strict
-ReadWritePaths=$state_dir $data_dir
+ReadWritePaths=$state_dir $data_dir $config_dir
 
 [Install]
 WantedBy=multi-user.target
@@ -279,14 +365,42 @@ if [[ $EUID -ne 0 ]]; then
 fi
 [[ $# -eq 0 ]] || { printf 'Usage: update-version\n' >&2; exit 2; }
 
-config=/etc/home-gallery/update.conf
-[[ -r $config ]] || { printf 'Missing updater configuration: %s\n' "$config" >&2; exit 1; }
+# The config file lives under the installation root's storage/config
+# We find it by reading the ROOT_PATH from the config itself, but we need
+# a starting point. The wrapper is installed at /usr/local/bin/update-version
+# and the config is at <root>/storage/config/update.conf.
+# We can't know <root> without reading the config, so we use a convention:
+# the config is at /etc/home-gallery/update.conf for backward compatibility
+# OR at <root>/storage/config/update.conf. We try both.
+config_candidates=(
+    "/etc/home-gallery/update.conf"
+)
+# If ROOT_PATH is set in environment (for testing), use it
+if [[ -n ${HOME_GALLERY_ROOT:-} ]]; then
+    config_candidates=("$HOME_GALLERY_ROOT/storage/config/update.conf" "${config_candidates[@]}")
+fi
+
+config=
+for candidate in "${config_candidates[@]}"; do
+    if [[ -r $candidate ]]; then
+        config=$candidate
+        break
+    fi
+done
+[[ -n $config ]] || { printf 'Missing updater configuration. Tried: %s\n' "${config_candidates[*]}" >&2; exit 1; }
+
 root=$(sed -n 's/^ROOT_PATH=//p' "$config")
 checkout=$(sed -n 's/^CHECKOUT_PATH=//p' "$config")
 [[ -n $root && -n $checkout && -f "$checkout/scripts/update-server.sh" ]] || {
     printf 'Saved HomeServerDev root, checkout, or updater is unavailable.\n' >&2
     exit 1
 }
+# Validate that the config path corresponds to the root
+expected_config="$root/storage/config/update.conf"
+if [[ $config != "$expected_config" && $config != "/etc/home-gallery/update.conf" ]]; then
+    printf 'Configuration file %s does not match root %s (expected %s)\n' "$config" "$root" "$expected_config" >&2
+    exit 1
+fi
 exec /bin/bash "$checkout/scripts/update-server.sh" --config "$config" --root "$root"
 WRAPPER
 sudo install -d -o root -g root -m 0755 /usr/local/bin
