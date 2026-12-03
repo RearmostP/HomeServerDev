@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# prerm script for home-gallery
+
+set -Eeuo pipefail
+
+case "$1" in
+    remove|upgrade|deconfigure)
+        # Stop and disable the service
+        if systemctl is-active --quiet home-gallery; then
+            systemctl stop home-gallery
+        fi
+        if systemctl is-enabled --quiet home-gallery; then
+            systemctl disable home-gallery
+        fi
+        ;;
+    
+    failed-upgrade)
+        ;;
+    
+    *)
+        echo "prerm called with unknown argument \`$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

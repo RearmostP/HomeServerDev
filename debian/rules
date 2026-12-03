@@ -1,0 +1,103 @@
+#!/usr/bin/make -f
+# Debian packaging rules for home-gallery
+
+export DH_VERBOSE = 1
+export PYBUILD_NAME = home-gallery
+
+# Version from changelog
+VERSION := $(shell dpkg-parsechangelog -S Version | cut -d- -f1)
+DEB_VERSION := $(shell dpkg-parsechangelog -S Version)
+
+%:
+	dh $@ --buildsystem=pybuild
+
+# Override dh_auto_build to build the browser frontend and prepare server
+override_dh_auto_build:
+	# Build browser frontend
+	cd clients/browser && npm ci --no-audit --no-fund
+	cd clients/browser && npm run build
+	
+	# Create the release directory structure
+	mkdir -p debian/home-gallery/usr/share/home-gallery/releases/$(VERSION)
+	
+	# Copy server code
+	cp -r server/* debian/home-gallery/usr/share/home-gallery/releases/$(VERSION)/server/
+	
+	# Copy built browser frontend
+	mkdir -p debian/home-gallery/usr/share/home-gallery/releases/$(VERSION)/clients/browser
+	cp clients/browser/dist/app.js debian/home-gallery/usr/share/home-gallery/releases/$(VERSION)/clients/browser/
+	cp clients/browser/app.css debian/home-gallery/usr/share/home-gallery/releases/$(VERSION)/clients/browser/
+	cp clients/browser/index.html debian/home-gallery/usr/share/home-gallery/releases/$(VERSION)/clients/browser/
+	cp clients/browser/auth-form.js debian/home-gallery/usr/share/home-gallery/releases/$(VERSION)/clients/browser/
+	cp clients/browser/crypto.js debian/home-gallery/usr/share/home-gallery/releases/$(VERSION)/clients/browser/
+	cp clients/browser/opaque-server.mjs debian/home-gallery/usr/share/home-gallery/releases/$(VERSION)/clients/browser/
+	cp clients/browser/package.json debian/home-gallery/usr/share/home-gallery/releases/$(VERSION)/clients/browser/
+	cp clients/browser/package-lock.json debian/home-gallery/usr/share/home-gallery/releases/$(VERSION)/clients/browser/
+	
+	# Copy Node.js (will be downloaded at install time via postinst)
+	# We bundle the Node.js version info for reproducibility
+	echo "22" > debian/home-gallery/usr/share/home-gallery/releases/$(VERSION)/.node-version
+	
+	# Copy RoleForge wheel URL info
+	echo "0.2.1" > debian/home-gallery/usr/share/home-gallery/releases/$(VERSION)/.roleforge-version
+	
+	# Create Python virtual environment with dependencies
+	python3 -m venv debian/home-gallery/usr/share/home-gallery/releases/$(VERSION)/server/.venv
+	debian/home-gallery/usr/share/home-gallery/releases/$(VERSION)/server/.venv/bin/pip install --no-cache-dir -r server/requirements.txt
+	
+	# Download and install RoleForge wheel for arm64
+	cd debian/home-gallery/usr/share/home-gallery/releases/$(VERSION)/server/.venv && \
+		curl --fail --silent --show-error --location --retry 2 --proto '=https' \
+		-o roleforge-0.2.1-cp310-abi3-manylinux_2_34_aarch64.whl \
+		https://github.com/RearmostP/RoleForge/releases/download/v0.2.1/roleforge-0.2.1-cp310-abi3-manylinux_2_34_aarch64.whl && \
+		bin/pip install --no-deps roleforge-0.2.1-cp310-abi3-manylinux_2_34_aarch64.whl && \
+		rm roleforge-0.2.1-cp310-abi3-manylinux_2_34_aarch64.whl
+	
+	# Verify the environment
+	debian/home-gallery/usr/share/home-gallery/releases/$(VERSION)/server/.venv/bin/pip check
+	
+	# Mark the environment as complete
+	touch debian/home-gallery/usr/share/home-gallery/releases/$(VERSION)/server/.venv/.home-gallery-complete
+	
+	# Set permissions
+	chmod -R a+rX debian/home-gallery/usr/share/home-gallery/releases/$(VERSION)/server/.venv
+	
+	# Copy setup script
+	cp debian/home-gallery-setup debian/home-gallery/usr/share/home-gallery/setup
+	chmod +x debian/home-gallery/usr/share/home-gallery/setup
+	
+	# Copy systemd service template
+	cp debian/home-gallery.service debian/home-gallery/usr/share/home-gallery/home-gallery.service.template
+	
+	# Copy RoleForge settings template
+	cp debian/home-gallery-host-settings.rfg.template debian/home-gallery/usr/share/home-gallery/home-gallery-host-settings.rfg.template
+
+# Override dh_auto_install to install additional files
+override_dh_auto_install:
+	dh_auto_install
+	
+	# Install the setup command wrapper
+	install -d debian/home-gallery/usr/bin
+	install -m 755 debian/home-gallery-setup-wrapper debian/home-gallery/usr/bin/home-gallery-setup
+	
+	# Install the update command wrapper
+	install -m 755 debian/home-gallery-update-wrapper debian/home-gallery/usr/bin/home-gallery-update
+	
+	# Install the version info file
+	echo "$(VERSION)" > debian/home-gallery/usr/share/home-gallery/VERSION
+
+# Override dh_installsystemd to use our service file
+override_dh_installsystemd:
+	dh_installsystemd --name=home-gallery --no-start --no-enable
+
+# Override dh_fixperms to preserve venv permissions
+override_dh_fixperms:
+	dh_fixperms --exclude=.venv
+
+# Don't strip binaries in the venv
+override_dh_strip:
+	dh_strip --exclude=.venv
+
+# Don't compress the venv
+override_dh_compress:
+	dh_compress -X.venv -Xnode_modules -Xdist

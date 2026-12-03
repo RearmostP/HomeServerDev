@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# postinst script for home-gallery
+
+set -Eeuo pipefail
+
+case "$1" in
+    configure)
+        # Create service user and group
+        if ! getent passwd home-gallery >/dev/null; then
+            useradd --system --user-group --no-create-home --shell /usr/sbin/nologin home-gallery
+        fi
+        
+        # Create base directories
+        install -d -m 0755 /var/lib/home-gallery
+        install -d -m 0750 -o root -g home-gallery /etc/home-gallery
+        install -d -m 0700 -o home-gallery -g home-gallery /var/lib/home-gallery/state
+        install -d -m 0700 -o home-gallery -g home-gallery /var/lib/home-gallery/data
+        
+        # Grant traversal access via ACLs if available
+        if command -v setfacl >/dev/null 2>&1; then
+            for path in /var/lib/home-gallery /etc/home-gallery /var/lib/home-gallery/state /var/lib/home-gallery/data; do
+                setfacl -m "u:home-gallery:--x" "$path" 2>/dev/null || true
+            done
+            parent=$(dirname /var/lib/home-gallery)
+            while [[ "$parent" != "/" && -n "$parent" ]]; do
+                setfacl -m "u:home-gallery:--x" "$parent" 2>/dev/null || true
+                parent=$(dirname "$parent")
+            done
+        fi
+        
+        # The VERSION file is already installed by dh_install
+        # The release directory is already installed by dh_install
+        
+        info "home-gallery package installed successfully."
+        info "Run 'sudo home-gallery-setup' to configure the gallery for first use."
+        info "Run 'sudo home-gallery-update' to update to a new version after package upgrade."
+        ;;
+    
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+    
+    *)
+        echo "postinst called with unknown argument \`$1'" >&2
+        exit 1
+        ;;
+esac
+
+# dh_installsystemd will handle service enable/start
+# We don't start the service here - user must run home-gallery-setup first
+
+exit 0

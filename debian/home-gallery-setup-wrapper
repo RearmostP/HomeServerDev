@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Wrapper for home-gallery-setup that ensures it runs with sudo
+
+set -Eeuo pipefail
+
+if [[ $EUID -ne 0 ]]; then
+    exec sudo -- /usr/share/home-gallery/setup "$@"
+fi
+
+exec /usr/share/home-gallery/setup "$@"

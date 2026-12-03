@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# postrm script for home-gallery
+
+set -Eeuo pipefail
+
+case "$1" in
+    remove)
+        # Clean up systemd
+        systemctl daemon-reload
+        ;;
+    
+    purge)
+        # Remove configuration and data directories
+        # Note: We preserve /var/lib/home-gallery/data and /etc/home-gallery
+        # to avoid accidental data loss. Admin must manually remove if desired.
+        rm -f /etc/home-gallery/gallery.env
+        rm -f /usr/share/home-gallery/VERSION
+        rm -f /usr/bin/home-gallery-setup
+        rm -f /usr/bin/home-gallery-update
+        
+        # Remove the current symlink
+        rm -f /usr/share/home-gallery/current
+        
+        # Remove service user (only if no other packages use it)
+        if getent passwd home-gallery >/dev/null; then
+            if ! grep -q "^home-gallery:" /etc/group; then
+                userdel home-gallery 2>/dev/null || true
+            fi
+        fi
+        ;;
+    
+    upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+        ;;
+    
+    *)
+        echo "postrm called with unknown argument \`$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

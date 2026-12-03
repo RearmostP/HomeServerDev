@@ -1,0 +1,22 @@
+Source: home-gallery
+Section: web
+Priority: optional
+Maintainer: David <d0508422623@gmail.com>
+Build-Depends: debhelper-compat (= 13), python3 (>= 3.10), python3-venv, nodejs (>= 22), npm, ca-certificates, curl, xz-utils
+Standards-Version: 4.6.2
+Homepage: https://github.com/RearmostP/HomeServerDev
+Vcs-Git: https://github.com/RearmostP/HomeServerDev.git
+Vcs-Browser: https://github.com/RearmostP/HomeServerDev
+
+Package: home-gallery
+Architecture: arm64
+Depends: ${misc:Depends}, ${python3:Depends}, python3 (>= 3.10), python3-venv, ca-certificates, curl, systemd, adduser, acl
+Recommends: tailscale
+Description: Home Gallery - Self-hosted encrypted photo gallery
+ Home Gallery is a self-hosted photo gallery with client-side encryption.
+ Photos are encrypted before upload using album keys. Users authenticate
+ with a single password via OPAQUE. Access is through a private Tailscale
+ network with HTTPS via RoleForge/tsnet.
+ .
+ This package contains the server backend (Python/Flask), pre-built browser
+ frontend, and all dependencies bundled for offline installation.

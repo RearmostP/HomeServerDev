@@ -32,7 +32,127 @@ python3 build-android.py
 
 הסקריפט משתמש בכלי הבנייה הזמינים ומוריד את החסרים. בהתקנה ראשונה ייתכן שתתבקש לאשר את רישיונות Android SDK. ה־APK נוצר ב־`clients/android/app/build/outputs/apk/debug/app-debug.apk`. הכתובת נשמרת בקובץ הגדרות מקומי המוחרג מ־Git ומוטמעת ב־APK שנוצר.
 
-### התקנה אוטומטית ב־Debian
+### התקנת חבילת .deb ב־Debian 13 (ARM64/AMD64)
+
+החבילה מכילה את כל הקוד, התלויות (Python, Node.js, RoleForge) וממשק הדפדפן המבונה מראש. אין צורך בבנייה או הורדות בזמן ההתקנה על השרת.
+
+#### התקנה ראשונה
+
+```bash
+# הורד את החבילה המתאימה לארכיטקטורה
+# ARM64:
+wget https://github.com/RearmostP/HomeServerDev/releases/download/v1.0.0/home-gallery_1.0.0-1_arm64.deb
+# AMD64:
+wget https://github.com/RearmostP/HomeServerDev/releases/download/v1.0.0/home-gallery_1.0.0-1_amd64.deb
+
+# התקן את החבילה
+sudo apt install ./home-gallery_1.0.0-1_arm64.deb
+
+# הגדר את הגלריה (ריצה חד-פעמית)
+sudo home-gallery-setup
+```
+
+הפקודה `home-gallery-setup` תבקש:
+1. **כתובת HTTPS של הגלריה** — `https://home-gallery.<tailnet>.ts.net`
+2. **מפתח Tailscale** — auth key ליצירת הצומת `home-gallery`
+3. **תיקיית אחסון** — ברירת מחדל: `home-gallery-storage` לצד תיקיית הבית של המשתמש שהפעיל `sudo`; אפשר להזין נתיב מוחלט אחר (למשל בכונן נפרד)
+
+הסקריפט יוצר:
+- משתמש מערכת `home-gallery` (ללא shell, ללא home)
+- תיקיות: `/var/lib/home-gallery/` (קוד, הגדרות, מצב), `/etc/home-gallery/` (סודות), `/var/lib/home-gallery/data/` (תמונות ומסד נתונים)
+- קישור `current` לגרסה הפעילה תחת `/usr/share/home-gallery/current`
+- שירות systemd מוקשח (`NoNewPrivileges`, `ProtectSystem=strict`, `ReadWritePaths` מוגבל)
+- מפתח OPAQUE חדש (אם לא קיים) נשמר ב־`/etc/home-gallery/opaque.env`
+
+#### עדכון לגרסה חדשה
+
+```bash
+# התקן את החבילה החדשה
+sudo apt install ./home-gallery_1.0.1-1_arm64.deb
+
+# הרץ עדכון (קורא הגדרות שמורות, מכין גרסה חדשה לצד הפעילה, בודק בריאות, מחליף אטומית)
+sudo home-gallery-update
+```
+
+העדכון:
+1. קורא את ההגדרות מ־`/etc/home-gallery/` ו־`/var/lib/home-gallery/`
+2. מכין את הגרסה החדשה ב־`/usr/share/home-gallery/releases/<version>/` עם קוד ותלויות עצמאיים
+3. יוצר קבצי הגדרה ייעודיים לגרסה החדשה (RoleForge, systemd)
+4. מחליף את הקישור `current` באופן אטומי
+5. מפעיל מחדש את השירות ובודק `/health` עם timeout של 30 שניות
+6. במקרה של כשל — מחזיר את `current` לגרסה הקודמת, מפעיל ומדווח מה רץ בפועל
+7. הגרסה הקודמת נשמרת במלואה (קוד + תלויות) וניתן לחזור אליה ידנית
+
+#### חזרה לגרסה קודמת (ידנית)
+
+```bash
+# רשום גרסאות זמינות
+ls /usr/share/home-gallery/releases/
+
+# החלף לגרסה קודמת
+sudo ln -sfn /usr/share/home-gallery/releases/1.0.0 /usr/share/home-gallery/current
+sudo systemctl restart home-gallery
+```
+
+חזרה אוטומטית מתבצעת רק בעדכון כושל. חזרה ידנית מותרת כל עוד הגרסה הקודמת יכולה לקרוא את הנתונים (אין מיגרציות מסד נתונים).
+
+#### בדיקת גרסה פעילה
+
+```bash
+readlink /usr/share/home-gallery/current
+# או
+curl http://127.0.0.1:8000/health | jq .
+```
+
+#### מבנה תיקיות
+
+```
+/usr/share/home-gallery/
+├── current -> releases/1.0.0          # קישור לגרסה פעילה
+├── releases/
+│   ├── 1.0.0/                         # גרסה מלאה ועצמאית
+│   │   ├── server/                    # קוד Python + venv + RoleForge
+│   │   ├── clients/browser/           # ממשק דפדפן מבונה
+│   │   └── node/                      # Node.js 22
+│   └── 1.0.1/                         # גרסה קודמת נשמרת
+├── VERSION                            # גרסת החבילה המותקנת
+├── setup                              # סקריפט הגדרה ראשונית
+├── update                             # סקריפט עדכון
+├── home-gallery.service.template      # תבנית systemd
+└── home-gallery-host-settings.rfg.template  # תבנית RoleForge
+
+/etc/home-gallery/
+├── opaque.env          # OPAQUE_SERVER_SETUP (0600)
+├── gallery.env         # GALLERY_ORIGIN (0600)
+└── tailscale.env       # TAILSCALE_AUTH_KEY (0640, group=home-gallery)
+
+/var/lib/home-gallery/
+├── state/              # מצב Tailscale, מפתחות
+│   └── tailscale/
+└── data/               # תמונות מוצפנות + gallery.sqlite3
+    ├── alice/
+    │   └── 001/
+    │       └── photo.bin
+    └── gallery.sqlite3
+```
+
+#### דרישות מערכת
+
+- Debian 13 (Trixie) — ARM64 או AMD64
+- `systemd`, `acl` (להרשאות traversal)
+- Tailscale מותקן בנפרד (החבילה לא מתקינה `tailscaled`)
+- HTTPS certificates מופעל ב־Tailnet, Device Approval מאושר לצומת `home-gallery`
+
+#### הסרה
+
+```bash
+sudo apt remove home-gallery        # שומר נתונים והגדרות
+sudo apt purge home-gallery         # מסיר גם הגדרות (לא נתונים ב־/var/lib/home-gallery/data)
+```
+
+> **הערה**: הנתונים (תמונות, מסד נתונים, מצב Tailscale) נשמרים ב־`/var/lib/home-gallery/data/` ו־`/var/lib/home-gallery/state/` ולא נמחקים בהסרה רגילה. למחיקה מלאה יש להסיר ידנית.
+
+### התקנה אוטומטית ב־Debian (סקריפט ישן — לא מומלץ)
 
 מתוך עותקים של שני המאגרים באותה תיקיית אב במחשב השרת, כמנהל עם גישת `sudo`, הרץ את הסקריפט מתוך HomeServerDev:
 

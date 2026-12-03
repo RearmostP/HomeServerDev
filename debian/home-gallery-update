@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# home-gallery-update - Update Home Gallery to a new version
+# This script prepares a new release alongside the current one,
+# runs health checks, and atomically switches the current symlink.
+
+set -Eeuo pipefail
+umask 022
+
+VERSION_FILE="/usr/share/home-gallery/VERSION"
+RELEASES_BASE="/usr/share/home-gallery/releases"
+CURRENT_LINK="/usr/share/home-gallery/current"
+CONFIG_DIR="/etc/home-gallery"
+STATE_DIR="/var/lib/home-gallery/state"
+DATA_DIR="/var/lib/home-gallery/data"
+ROOT_DIR="/var/lib/home-gallery"
+SERVICE="home-gallery"
+SERVICE_USER="home-gallery"
+SERVICE_GROUP="home-gallery"
+
+die() { printf 'Update error: %s\n' "$*" >&2; exit 1; }
+step() { printf '\n%s\n' "$*"; }
+info() { printf '%s\n' "$*"; }
+warn() { printf 'Warning: %s\n' "$*" >&2; }
+
+# Check if running as root
+[[ $EUID -eq 0 ]] || die "This command must be run as root (use sudo)."
+
+# Check if current release exists
+[[ -L "$CURRENT_LINK" ]] || die "No current release found. Run 'sudo home-gallery-setup' first."
+CURRENT_RELEASE=$(readlink -f "$CURRENT_LINK")
+[[ -d "$CURRENT_RELEASE" ]] || die "Current release directory not found: $CURRENT_RELEASE"
+
+CURRENT_VERSION=$(basename "$CURRENT_RELEASE")
+info "Current version: $CURRENT_VERSION"
+
+# Read new version from VERSION file (updated by package install)
+if [[ ! -r "$VERSION_FILE" ]]; then
+    die "Version file not found: $VERSION_FILE"
+fi
+NEW_VERSION=$(cat "$VERSION_FILE")
+[[ -n "$NEW_VERSION" ]] || die "Version file is empty."
+
+if [[ "$NEW_VERSION" == "$CURRENT_VERSION" ]]; then
+    info "Already on version $NEW_VERSION. No update needed."
+    exit 0
+fi
+
+NEW_RELEASE="$RELEASES_BASE/$NEW_VERSION"
+[[ -d "$NEW_RELEASE" ]] || die "New release directory not found: $NEW_RELEASE"
+[[ -f "$NEW_RELEASE/server/main.py" ]] || die "Server code not found in new release."
+[[ -f "$NEW_RELEASE/server/.venv/.home-gallery-complete" ]] || die "Python environment not ready in new release."
+
+step "Preparing update to version $NEW_VERSION"
+
+# Create rollback directory in new release
+mkdir -p "$NEW_RELEASE/rollback"
+
+# Copy current systemd service for rollback
+UNIT_FILE="/etc/systemd/system/home-gallery.service"
+if [[ -f "$UNIT_FILE" ]]; then
+    cp -p "$UNIT_FILE" "$NEW_RELEASE/rollback/home-gallery.service.previous"
+    # Extract current working directory and exec start for comparison
+    PREVIOUS_WORKING_DIRECTORY=$(grep '^WorkingDirectory=' "$UNIT_FILE" | cut -d= -f2-)
+    PREVIOUS_EXEC_START=$(grep '^ExecStart=' "$UNIT_FILE" | cut -d= -f2-)
+    PREVIOUS_SERVICE_PATH=$(grep '^Environment=PATH=' "$UNIT_FILE" | cut -d= -f2-)
+    PREVIOUS_PATH_SUFFIX="${PREVIOUS_SERVICE_PATH#*:}"
+else
+    die "Current systemd unit not found: $UNIT_FILE"
+fi
+
+# Create RoleForge settings for new release
+step "Creating RoleForge settings for new release"
+sed \
+    -e "s|__CONFIG_DIR__|$CONFIG_DIR|g" \
+    -e "s|__STATE_DIR__|$STATE_DIR|g" \
+    "$NEW_RELEASE/../home-gallery-host-settings.rfg.template" > "$NEW_RELEASE/rollback/home-gallery-host-settings.rfg"
+cp "$NEW_RELEASE/rollback/home-gallery-host-settings.rfg" "$NEW_RELEASE/server/home-gallery-host-settings.rfg"
+
+# Create systemd service for new release
+step "Creating systemd service for new release"
+NODE_BIN_PATH="$NEW_RELEASE/node/bin"
+sed \
+    -e "s|__WORKING_DIRECTORY__|$NEW_RELEASE/server|g" \
+    -e "s|__CONFIG_DIR__|$CONFIG_DIR|g" \
+    -e "s|__DATA_DIR__|$DATA_DIR|g" \
+    -e "s|__STATE_DIR__|$STATE_DIR|g" \
+    -e "s|__ROOT__|$ROOT_DIR|g" \
+    -e "s|__NODE_BIN__|$NODE_BIN_PATH|g" \
+    "$NEW_RELEASE/../home-gallery.service.template" > "$NEW_RELEASE/rollback/home-gallery.service.new"
+
+# Validate the new service file has the expected changes
+awk \
+    -v old_working_directory="$PREVIOUS_WORKING_DIRECTORY" \
+    -v new_working_directory="$NEW_RELEASE/server" \
+    -v old_exec_start="$PREVIOUS_EXEC_START" \
+    -v old_service_path="$PREVIOUS_SERVICE_PATH" \
+    -v previous_path_suffix="$PREVIOUS_PATH_SUFFIX" \
+    -v node_bin="$NODE_BIN_PATH" '
+    /^WorkingDirectory=/ {
+        working_count++
+        if ($0 != "WorkingDirectory=" old_working_directory) exit 21
+        print "WorkingDirectory=" new_working_directory
+        next
+    }
+    /^ExecStart=/ {
+        exec_count++
+        if ($0 != "ExecStart=" old_exec_start) exit 22
+        print "ExecStart=" new_working_directory "/.venv/bin/python main.py"
+        next
+    }
+    /^Environment=PATH=/ {
+        path_count++
+        if ($0 != "Environment=PATH=" old_service_path) exit 24
+        print "Environment=PATH=" node_bin ":" previous_path_suffix
+        next
+    }
+    { print }
+    END {
+        if (working_count != 1 || exec_count != 1 || path_count != 1) exit 23
+    }' "$UNIT_FILE" > /dev/null || die "The existing systemd unit has unexpected paths; refusing to replace it."
+
+# Make the new release read-only
+chmod -R go-w "$NEW_RELEASE"
+
+# Health check function
+check_health() {
+    local response
+    response=$(curl --noproxy '*' --silent --fail --max-time 3 http://127.0.0.1:8000/health 2>/dev/null) || return 1
+    python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("status") == "healthy" else 1)' <<< "$response"
+}
+
+# Rollback function
+rollback_activation() {
+    printf 'Restoring the previous systemd configuration and release...\n' >&2
+    if install -o root -g root -m 0644 \
+        "$NEW_RELEASE/rollback/home-gallery.service.previous" "$UNIT_FILE" &&
+        systemctl daemon-reload &&
+        systemctl restart "$SERVICE"
+    then
+        if check_health; then
+            printf 'Rollback succeeded; previous release (%s) remains active. Failed release retained at %s\n' \
+                "$CURRENT_VERSION" "$NEW_RELEASE" >&2
+        else
+            printf 'Rollback restarted the previous release, but its health check also failed.\n' >&2
+        fi
+    else
+        printf 'Rollback could not restart the previous release. Inspect %s and systemd logs.\n' \
+            "$NEW_RELEASE" >&2
+    fi
+}
+
+# Trap for cleanup on failure
+activation_started=false
+on_exit() {
+    local result=$?
+    trap - EXIT
+    if (( result != 0 )) && [[ $activation_started == true ]]; then
+        rollback_activation
+    fi
+    exit "$result"
+}
+trap on_exit EXIT
+
+# Activate new release
+step "Activating new release $NEW_VERSION"
+activation_started=true
+install -o root -g root -m 0644 \
+    "$NEW_RELEASE/rollback/home-gallery.service.new" "$UNIT_FILE"
+systemctl daemon-reload
+systemctl restart "$SERVICE"
+
+# Health check with timeout
+healthy=false
+for i in {1..30}; do
+    if check_health; then
+        healthy=true
+        break
+    fi
+    sleep 1
+done
+
+if [[ $healthy != true ]]; then
+    die "The new release failed its health check after 30 seconds."
+fi
+
+# Update the current symlink atomically
+ln -sfn "$NEW_RELEASE" "$CURRENT_LINK"
+
+activation_started=false
+
+step "Update successful!"
+printf '\nHome Gallery updated to version %s\n' "$NEW_VERSION"
+printf 'Previous release: %s (retained at %s)\n' "$CURRENT_VERSION" "$CURRENT_RELEASE"
+printf 'Service logs: sudo journalctl -u home-gallery -f\n'
+printf 'To rollback manually: sudo ln -sfn %s %s && sudo systemctl restart home-gallery\n' "$CURRENT_RELEASE" "$CURRENT_LINK"

@@ -1,0 +1,17 @@
+# Main release directory
+usr/share/home-gallery/releases/* usr/share/home-gallery/releases/
+
+# Setup and update scripts
+usr/share/home-gallery/setup usr/share/home-gallery/
+usr/share/home-gallery/home-gallery.service.template usr/share/home-gallery/
+usr/share/home-gallery/home-gallery-host-settings.rfg.template usr/share/home-gallery/
+
+# Version file
+usr/share/home-gallery/VERSION usr/share/home-gallery/
+
+# Wrapper scripts
+usr/bin/home-gallery-setup usr/bin/
+usr/bin/home-gallery-update usr/bin/
+
+# Systemd service (installed via dh_installsystemd)
+# debian/home-gallery.service etc/systemd/system/

@@ -1,0 +1,12 @@
+home-gallery (1.0.0-1) unstable; urgency=medium
+
+  * Initial Debian package release for Home Gallery
+  * Pre-built browser frontend bundled with server code
+  * All Python and Node.js dependencies included for offline installation
+  * Systemd service with proper hardening (NoNewPrivileges, ProtectSystem, etc.)
+  * Setup command for first-time configuration with interactive prompts
+  * Update command for atomic releases with health checks and rollback
+  * RoleForge/Tailscale integration for HTTPS via Tailnet
+  * OPAQUE authentication with client-side encryption
+
+ -- David <d0508422623@gmail.com>  Sun, 03 Dec 2026 09:00:00 +0200

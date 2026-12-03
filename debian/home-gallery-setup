@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+# home-gallery-setup - First-time configuration for Home Gallery
+# This script is run after package installation to configure the service.
+
+set -Eeuo pipefail
+umask 022
+
+# Version from package
+VERSION_FILE="/usr/share/home-gallery/VERSION"
+if [[ -r "$VERSION_FILE" ]]; then
+    VERSION=$(cat "$VERSION_FILE")
+else
+    VERSION="unknown"
+fi
+
+RELEASES_BASE="/usr/share/home-gallery/releases"
+RELEASE_DIR="$RELEASES_BASE/$VERSION"
+CURRENT_LINK="/usr/share/home-gallery/current"
+CONFIG_DIR="/etc/home-gallery"
+STATE_DIR="/var/lib/home-gallery/state"
+DATA_DIR="/var/lib/home-gallery/data"
+ROOT_DIR="/var/lib/home-gallery"
+
+SERVICE="home-gallery"
+SERVICE_USER="home-gallery"
+SERVICE_GROUP="home-gallery"
+
+die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+step() { printf '\n%s\n' "$*"; }
+info() { printf '%s\n' "$*"; }
+warn() { printf 'Warning: %s\n' "$*" >&2; }
+
+# Check if running as root (via sudo)
+if [[ $EUID -ne 0 ]]; then
+    die "This command must be run as root (use sudo)."
+fi
+
+# Check if we're on Debian
+[[ -r /etc/os-release ]] || die "Could not detect Debian."
+source /etc/os-release
+[[ ${ID:-} == debian ]] || die "This setup requires Debian."
+
+# Check if release directory exists
+[[ -d "$RELEASE_DIR" ]] || die "Release directory not found: $RELEASE_DIR"
+[[ -f "$RELEASE_DIR/server/main.py" ]] || die "Server code not found in release."
+[[ -f "$RELEASE_DIR/server/.venv/.home-gallery-complete" ]] || die "Python environment not ready."
+
+# Check for existing installation from old installer
+if [[ -d /opt/home-gallery ]] || [[ -d /server-storage ]] || [[ -f /etc/home-gallery/opaque.env ]]; then
+    die "Existing installation detected from the old installer (files in /opt/home-gallery, /server-storage, or /etc/home-gallery/opaque.env). Please migrate manually or remove the old installation first."
+fi
+
+# Check if already configured
+if [[ -L "$CURRENT_LINK" ]] && [[ -f "$CONFIG_DIR/gallery.env" ]] && [[ -f "$CONFIG_DIR/opaque.env" ]]; then
+    current_target=$(readlink -f "$CURRENT_LINK")
+    if [[ "$current_target" == "$RELEASE_DIR" ]]; then
+        info "Home Gallery is already configured with version $VERSION."
+        info "Run 'sudo home-gallery-update' to update to a new version."
+        exit 0
+    else
+        warn "A different version is currently active: $current_target"
+        warn "Run 'sudo home-gallery-update' to switch versions."
+        exit 1
+    fi
+fi
+
+step "Home Gallery Setup - Version $VERSION"
+
+# Identify the user who invoked sudo
+SUDO_USER="${SUDO_USER:-}"
+if [[ -z "$SUDO_USER" ]] || [[ "$SUDO_USER" == "root" ]]; then
+    # Try to get from logname
+    if command -v logname >/dev/null 2>&1; then
+        SUDO_USER=$(logname 2>/dev/null || true)
+    fi
+fi
+
+if [[ -z "$SUDO_USER" ]] || [[ "$SUDO_USER" == "root" ]]; then
+    # Ask explicitly
+    read -r -p "Enter the username of the account that should own the gallery data: " SUDO_USER
+    [[ -n "$SUDO_USER" ]] || die "Username is required."
+    id "$SUDO_USER" >/dev/null 2>&1 || die "User '$SUDO_USER' does not exist."
+fi
+
+# Get the home directory of that user
+USER_HOME=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+[[ -n "$USER_HOME" && -d "$USER_HOME" ]] || die "Could not determine home directory for user '$SUDO_USER'."
+
+info "Configuring for user: $SUDO_USER (home: $USER_HOME)"
+
+# Create service user and group if they don't exist
+if ! getent passwd "$SERVICE_USER" >/dev/null; then
+    step "Creating service user and group"
+    useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER"
+fi
+SERVICE_GROUP=$(id -gn "$SERVICE_USER")
+
+# Create directory structure
+step "Creating directory structure"
+install -d -m 0755 "$ROOT_DIR"
+install -d -m 0750 -o root -g "$SERVICE_GROUP" "$CONFIG_DIR"
+install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_GROUP" "$STATE_DIR"
+install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_GROUP" "$DATA_DIR"
+
+# Grant traversal access to the service user via ACLs
+# This avoids changing ownership on shared system directories
+if command -v setfacl >/dev/null 2>&1; then
+    # Apply ACLs on path components for traversal
+    for path in "$ROOT_DIR" "$CONFIG_DIR" "$STATE_DIR" "$DATA_DIR"; do
+        setfacl -m "u:$SERVICE_USER:--x" "$path" 2>/dev/null || true
+    done
+    # Also on parent directories up to root
+    parent=$(dirname "$ROOT_DIR")
+    while [[ "$parent" != "/" && -n "$parent" ]]; do
+        setfacl -m "u:$SERVICE_USER:--x" "$parent" 2>/dev/null || true
+        parent=$(dirname "$parent")
+    done
+else
+    warn "setfacl not available; service user may not have traversal access to all paths."
+    warn "Install 'acl' package for proper permission isolation."
+fi
+
+# Ask for gallery HTTPS origin
+step "Gallery HTTPS Origin"
+read -r -p "Enter the gallery HTTPS origin (https://home-gallery.<tailnet>.ts.net): " GALLERY_ORIGIN
+[[ -n "$GALLERY_ORIGIN" ]] || die "Gallery origin is required."
+
+# Validate origin format
+python3 - "$GALLERY_ORIGIN" <<'PY'
+import sys
+from urllib.parse import urlsplit
+
+origin = urlsplit(sys.argv[1])
+host = origin.hostname or ""
+if (
+    origin.scheme != "https"
+    or not host
+    or origin.netloc.casefold() != host.casefold()
+    or origin.path
+    or origin.query
+    or origin.fragment
+    or not host.isascii()
+    or host != host.lower()
+    or not host.endswith(".ts.net")
+):
+    raise SystemExit("GALLERY_ORIGIN must be a lowercase HTTPS .ts.net origin without a path or port.")
+PY
+
+# Ask for Tailscale auth key
+step "Tailscale Authentication"
+if [[ -f "$CONFIG_DIR/tailscale.env" ]]; then
+    info "Tailscale auth key already configured."
+else
+    read -r -s -p "Enter Tailscale auth key: " TAILSCALE_AUTH_KEY
+    printf '\n'
+    [[ -n "$TAILSCALE_AUTH_KEY" ]] || die "Tailscale auth key is required."
+    (umask 077; printf 'TAILSCALE_AUTH_KEY=%s\n' "$TAILSCALE_AUTH_KEY" > "$CONFIG_DIR/tailscale.env")
+    chown root:"$SERVICE_GROUP" "$CONFIG_DIR/tailscale.env"
+    chmod 0640 "$CONFIG_DIR/tailscale.env"
+    unset TAILSCALE_AUTH_KEY
+fi
+
+# Generate OPAQUE server setup if not exists
+step "OPAQUE Server Setup"
+if [[ -f "$CONFIG_DIR/opaque.env" ]]; then
+    info "OPAQUE server setup already exists."
+else
+    info "Generating OPAQUE server setup..."
+    # Use the bundled Node.js from the release
+    NODE_BIN="$RELEASE_DIR/node/bin"
+    if [[ ! -x "$NODE_BIN/node" ]]; then
+        # Download Node.js if not bundled
+        step "Downloading Node.js 22 for OPAQUE setup"
+        ARCH=$(dpkg --print-architecture)
+        case "$ARCH" in
+            amd64) NODE_ARCH="x64" ;;
+            arm64) NODE_ARCH="arm64" ;;
+            *) die "Unsupported architecture: $ARCH" ;;
+        esac
+        NODE_BASE="https://nodejs.org/dist/latest-v22.x"
+        SCRATCH=$(mktemp -d)
+        trap 'rm -rf -- "$SCRATCH"' EXIT
+        curl --fail --silent --show-error --location --retry 2 --proto '=https' -o "$SCRATCH/SHASUMS256.txt" "$NODE_BASE/SHASUMS256.txt"
+        ARCHIVE=$(awk -v arch="$NODE_ARCH" '$2 ~ ("^node-v22[.][0-9]+[.][0-9]+-linux-" arch "[.]tar[.]xz$") { print $2 }' "$SCRATCH/SHASUMS256.txt")
+        [[ $ARCHIVE =~ ^node-v22\.[0-9]+\.[0-9]+-linux-(x64|arm64)\.tar\.xz$ ]] || die "Could not identify Node.js release."
+        curl --fail --silent --show-error --location --retry 2 --proto '=https' -o "$SCRATCH/$ARCHIVE" "$NODE_BASE/$ARCHIVE"
+        (cd "$SCRATCH" && awk -v archive="$ARCHIVE" '$2 == archive { print; found=1 } END { if (!found) exit 1 }' SHASUMS256.txt | sha256sum --check --strict --status)
+        tar -xJf "$SCRATCH/$ARCHIVE" -C "$RELEASE_DIR" --strip-components=1
+        NODE_BIN="$RELEASE_DIR/node/bin"
+    fi
+    
+    export PATH="$NODE_BIN:$PATH"
+    SETUP=$(node --input-type=module <<'JS'
+import * as opaque from "@serenity-kit/opaque";
+await opaque.ready;
+process.stdout.write(opaque.server.createSetup());
+JS
+)
+    [[ $SETUP =~ ^[A-Za-z0-9_+/=-]+$ ]] || die "Could not generate OPAQUE setup."
+    (umask 077; printf 'OPAQUE_SERVER_SETUP=%s\n' "$SETUP" > "$CONFIG_DIR/opaque.env")
+    chmod 0600 "$CONFIG_DIR/opaque.env"
+fi
+
+# Write gallery.env
+step "Writing gallery configuration"
+printf 'GALLERY_ORIGIN=%s\n' "$GALLERY_ORIGIN" > "$CONFIG_DIR/gallery.env"
+chmod 0600 "$CONFIG_DIR/gallery.env"
+
+# Create RoleForge settings file for this release
+step "Creating RoleForge settings"
+sed \
+    -e "s|__CONFIG_DIR__|$CONFIG_DIR|g" \
+    -e "s|__STATE_DIR__|$STATE_DIR|g" \
+    "$RELEASE_DIR/../home-gallery-host-settings.rfg.template" > "$RELEASE_DIR/server/home-gallery-host-settings.rfg"
+
+# Create systemd service file for this release
+step "Creating systemd service"
+NODE_BIN_PATH="$RELEASE_DIR/node/bin"
+sed \
+    -e "s|__WORKING_DIRECTORY__|$RELEASE_DIR/server|g" \
+    -e "s|__CONFIG_DIR__|$CONFIG_DIR|g" \
+    -e "s|__DATA_DIR__|$DATA_DIR|g" \
+    -e "s|__STATE_DIR__|$STATE_DIR|g" \
+    -e "s|__ROOT__|$ROOT_DIR|g" \
+    -e "s|__NODE_BIN__|$NODE_BIN_PATH|g" \
+    "$RELEASE_DIR/../home-gallery.service.template" > "$RELEASE_DIR/rollback/home-gallery.service"
+mkdir -p "$RELEASE_DIR/rollback"
+cp "$RELEASE_DIR/rollback/home-gallery.service" "$RELEASE_DIR/server/home-gallery.service"
+
+# Install systemd service
+install -m 0644 "$RELEASE_DIR/rollback/home-gallery.service" /etc/systemd/system/home-gallery.service
+systemctl daemon-reload
+systemctl enable "$SERVICE"
+
+# Stop any system-wide Tailscale service
+if systemctl is-active --quiet tailscaled.service || systemctl is-enabled --quiet tailscaled.service; then
+    step "Stopping any previous system-wide Tailscale service"
+fi
+if systemctl is-active --quiet tailscaled.service; then
+    systemctl stop tailscaled.service
+fi
+if systemctl is-enabled --quiet tailscaled.service; then
+    systemctl disable tailscaled.service
+fi
+
+# Create the current symlink atomically
+step "Activating release $VERSION"
+ln -sfn "$RELEASE_DIR" "$CURRENT_LINK"
+
+# Start the service
+systemctl restart "$SERVICE"
+
+# Health check
+step "Checking the gallery"
+ready=false
+for i in {1..20}; do
+    if curl --noproxy '*' --silent --fail --max-time 3 http://127.0.0.1:8000/health >/dev/null 2>&1; then
+        # Verify health endpoint returns healthy status
+        response=$(curl --noproxy '*' --silent --fail --max-time 3 http://127.0.0.1:8000/health 2>/dev/null)
+        if python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("status") == "healthy" else 1)' <<< "$response" 2>/dev/null; then
+            ready=true
+            break
+        fi
+    fi
+    sleep 1
+done
+
+if [[ $ready == true ]]; then
+    step "Setup complete!"
+    printf '\nOpen the gallery from the tailnet: %s/\n' "$GALLERY_ORIGIN"
+    printf 'Service logs: sudo journalctl -u home-gallery -f\n'
+    printf 'Update command: sudo home-gallery-update\n'
+else
+    die "The service did not respond or health check failed. Inspect: sudo journalctl -u home-gallery -n 50"
+fi

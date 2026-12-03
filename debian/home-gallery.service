@@ -1,0 +1,26 @@
+[Unit]
+Description=Home Gallery
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=home-gallery
+Group=home-gallery
+WorkingDirectory=/usr/share/home-gallery/current/server
+EnvironmentFile=/etc/home-gallery/opaque.env
+EnvironmentFile=/etc/home-gallery/gallery.env
+Environment=GALLERY_TAILSCALE_ROLE=1
+Environment=GALLERY_STORAGE_ROOT=/var/lib/home-gallery/data
+Environment=PATH=/usr/share/home-gallery/current/node/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/share/home-gallery/current/server/.venv/bin/python main.py
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=read-only
+ProtectSystem=strict
+ReadWritePaths=/var/lib/home-gallery/state /var/lib/home-gallery/data /etc/home-gallery
+BindReadOnlyPaths=/var/lib/home-gallery
+
+[Install]
+WantedBy=multi-user.target
