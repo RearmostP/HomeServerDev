@@ -17,13 +17,15 @@ RELEASES_BASE="/usr/share/home-gallery/releases"
 RELEASE_DIR="$RELEASES_BASE/$VERSION"
 CURRENT_LINK="/usr/share/home-gallery/current"
 CONFIG_DIR="/etc/home-gallery"
-STATE_DIR="/var/lib/home-gallery/state"
-DATA_DIR="/var/lib/home-gallery/data"
 ROOT_DIR="/var/lib/home-gallery"
 
 SERVICE="home-gallery"
 SERVICE_USER="home-gallery"
 SERVICE_GROUP="home-gallery"
+
+# Storage directories (will be set after user input)
+STATE_DIR=""
+DATA_DIR=""
 
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 step() { printf '\n%s\n' "$*"; }
@@ -88,6 +90,32 @@ USER_HOME=$(getent passwd "$SUDO_USER" | cut -d: -f6)
 
 info "Configuring for user: $SUDO_USER (home: $USER_HOME)"
 
+# Ask for storage directory
+step "Storage Directory"
+DEFAULT_STORAGE="$USER_HOME/home-gallery-storage"
+read -r -p "Enter storage directory for photos and database [$DEFAULT_STORAGE]: " STORAGE_INPUT
+STORAGE_ROOT="${STORAGE_INPUT:-$DEFAULT_STORAGE}"
+
+# Validate it's an absolute path
+if [[ "$STORAGE_ROOT" != /* ]]; then
+    die "Storage path must be absolute: $STORAGE_ROOT"
+fi
+
+# Expand tilde if present
+STORAGE_ROOT="${STORAGE_ROOT/#\~/$USER_HOME}"
+
+# Create the storage root directory
+mkdir -p "$STORAGE_ROOT"
+[[ -d "$STORAGE_ROOT" ]] || die "Could not create storage directory: $STORAGE_ROOT"
+
+# Set STATE_DIR and DATA_DIR under the storage root
+STATE_DIR="$STORAGE_ROOT/state"
+DATA_DIR="$STORAGE_ROOT/data"
+
+info "Storage root: $STORAGE_ROOT"
+info "  State: $STATE_DIR"
+info "  Data:  $DATA_DIR"
+
 # Create service user and group if they don't exist
 if ! getent passwd "$SERVICE_USER" >/dev/null; then
     step "Creating service user and group"
@@ -115,6 +143,13 @@ if command -v setfacl >/dev/null 2>&1; then
         setfacl -m "u:$SERVICE_USER:--x" "$parent" 2>/dev/null || true
         parent=$(dirname "$parent")
     done
+    # Also for storage root and its parents
+    parent=$(dirname "$STORAGE_ROOT")
+    while [[ "$parent" != "/" && -n "$parent" ]]; do
+        setfacl -m "u:$SERVICE_USER:--x" "$parent" 2>/dev/null || true
+        parent=$(dirname "$parent")
+    done
+    setfacl -m "u:$SERVICE_USER:--x" "$STORAGE_ROOT" 2>/dev/null || true
 else
     warn "setfacl not available; service user may not have traversal access to all paths."
     warn "Install 'acl' package for proper permission isolation."
@@ -211,7 +246,9 @@ step "Creating RoleForge settings"
 sed \
     -e "s|__CONFIG_DIR__|$CONFIG_DIR|g" \
     -e "s|__STATE_DIR__|$STATE_DIR|g" \
-    "$RELEASE_DIR/../home-gallery-host-settings.rfg.template" > "$RELEASE_DIR/server/home-gallery-host-settings.rfg"
+    "$RELEASE_DIR/../home-gallery-host-settings.rfg.template" > "$RELEASE_DIR/rollback/home-gallery-host-settings.rfg"
+mkdir -p "$RELEASE_DIR/rollback"
+cp "$RELEASE_DIR/rollback/home-gallery-host-settings.rfg" "$RELEASE_DIR/server/home-gallery-host-settings.rfg"
 
 # Create systemd service file for this release
 step "Creating systemd service"
@@ -224,7 +261,6 @@ sed \
     -e "s|__ROOT__|$ROOT_DIR|g" \
     -e "s|__NODE_BIN__|$NODE_BIN_PATH|g" \
     "$RELEASE_DIR/../home-gallery.service.template" > "$RELEASE_DIR/rollback/home-gallery.service"
-mkdir -p "$RELEASE_DIR/rollback"
 cp "$RELEASE_DIR/rollback/home-gallery.service" "$RELEASE_DIR/server/home-gallery.service"
 
 # Install systemd service

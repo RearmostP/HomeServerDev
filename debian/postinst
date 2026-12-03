@@ -10,15 +10,13 @@ case "$1" in
             useradd --system --user-group --no-create-home --shell /usr/sbin/nologin home-gallery
         fi
         
-        # Create base directories
+        # Create base directories (config and root only; data/state created by setup)
         install -d -m 0755 /var/lib/home-gallery
         install -d -m 0750 -o root -g home-gallery /etc/home-gallery
-        install -d -m 0700 -o home-gallery -g home-gallery /var/lib/home-gallery/state
-        install -d -m 0700 -o home-gallery -g home-gallery /var/lib/home-gallery/data
         
         # Grant traversal access via ACLs if available
         if command -v setfacl >/dev/null 2>&1; then
-            for path in /var/lib/home-gallery /etc/home-gallery /var/lib/home-gallery/state /var/lib/home-gallery/data; do
+            for path in /var/lib/home-gallery /etc/home-gallery; do
                 setfacl -m "u:home-gallery:--x" "$path" 2>/dev/null || true
             done
             parent=$(dirname /var/lib/home-gallery)

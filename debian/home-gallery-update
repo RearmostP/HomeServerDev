@@ -10,8 +10,6 @@ VERSION_FILE="/usr/share/home-gallery/VERSION"
 RELEASES_BASE="/usr/share/home-gallery/releases"
 CURRENT_LINK="/usr/share/home-gallery/current"
 CONFIG_DIR="/etc/home-gallery"
-STATE_DIR="/var/lib/home-gallery/state"
-DATA_DIR="/var/lib/home-gallery/data"
 ROOT_DIR="/var/lib/home-gallery"
 SERVICE="home-gallery"
 SERVICE_USER="home-gallery"
@@ -50,23 +48,51 @@ NEW_RELEASE="$RELEASES_BASE/$NEW_VERSION"
 [[ -f "$NEW_RELEASE/server/main.py" ]] || die "Server code not found in new release."
 [[ -f "$NEW_RELEASE/server/.venv/.home-gallery-complete" ]] || die "Python environment not ready in new release."
 
+# Read storage paths from current systemd service file
+UNIT_FILE="/etc/systemd/system/home-gallery.service"
+if [[ ! -f "$UNIT_FILE" ]]; then
+    die "Current systemd unit not found: $UNIT_FILE"
+fi
+
+# Extract GALLERY_STORAGE_ROOT from Environment= line in service file
+STORAGE_ROOT=$(grep '^Environment=GALLERY_STORAGE_ROOT=' "$UNIT_FILE" | cut -d= -f2-)
+if [[ -z "$STORAGE_ROOT" ]]; then
+    # Fallback: try to read from gallery.env
+    if [[ -f "$CONFIG_DIR/gallery.env" ]]; then
+        # Not in gallery.env, try to infer from current release's RoleForge settings
+        RFG_FILE="$CURRENT_RELEASE/server/home-gallery-host-settings.rfg"
+        if [[ -f "$RFG_FILE" ]]; then
+            STATE_DIR=$(grep 'state_dir' "$RFG_FILE" | sed 's/.*= *"\([^"]*\)".*/\1/' | sed 's|/tailscale$||')
+            if [[ -n "$STATE_DIR" ]]; then
+                STORAGE_ROOT=$(dirname "$STATE_DIR")
+            fi
+        fi
+    fi
+fi
+
+if [[ -z "$STORAGE_ROOT" ]]; then
+    die "Could not determine storage root from current configuration."
+fi
+
+STATE_DIR="$STORAGE_ROOT/state"
+DATA_DIR="$STORAGE_ROOT/data"
+
+info "Storage root: $STORAGE_ROOT"
+info "  State: $STATE_DIR"
+info "  Data:  $DATA_DIR"
+
 step "Preparing update to version $NEW_VERSION"
 
 # Create rollback directory in new release
 mkdir -p "$NEW_RELEASE/rollback"
 
 # Copy current systemd service for rollback
-UNIT_FILE="/etc/systemd/system/home-gallery.service"
-if [[ -f "$UNIT_FILE" ]]; then
-    cp -p "$UNIT_FILE" "$NEW_RELEASE/rollback/home-gallery.service.previous"
-    # Extract current working directory and exec start for comparison
-    PREVIOUS_WORKING_DIRECTORY=$(grep '^WorkingDirectory=' "$UNIT_FILE" | cut -d= -f2-)
-    PREVIOUS_EXEC_START=$(grep '^ExecStart=' "$UNIT_FILE" | cut -d= -f2-)
-    PREVIOUS_SERVICE_PATH=$(grep '^Environment=PATH=' "$UNIT_FILE" | cut -d= -f2-)
-    PREVIOUS_PATH_SUFFIX="${PREVIOUS_SERVICE_PATH#*:}"
-else
-    die "Current systemd unit not found: $UNIT_FILE"
-fi
+cp -p "$UNIT_FILE" "$NEW_RELEASE/rollback/home-gallery.service.previous"
+# Extract current working directory and exec start for comparison
+PREVIOUS_WORKING_DIRECTORY=$(grep '^WorkingDirectory=' "$UNIT_FILE" | cut -d= -f2-)
+PREVIOUS_EXEC_START=$(grep '^ExecStart=' "$UNIT_FILE" | cut -d= -f2-)
+PREVIOUS_SERVICE_PATH=$(grep '^Environment=PATH=' "$UNIT_FILE" | cut -d= -f2-)
+PREVIOUS_PATH_SUFFIX="${PREVIOUS_SERVICE_PATH#*:}"
 
 # Create RoleForge settings for new release
 step "Creating RoleForge settings for new release"
